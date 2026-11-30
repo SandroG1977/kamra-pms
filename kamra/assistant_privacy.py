@@ -84,6 +84,10 @@ def processor_disclosure(base_url: str | None) -> str:
 	def on(*domains: str) -> bool:
 		return any(host == d or host.endswith("." + d) for d in domains)
 
+	if "irca" in (base_url or "").lower() or host == "gateway":
+		return (
+			"UnitHOS Copilot (De Fábrica): procesado de forma privada en la red de agentes UnitHOS con el Agente Empleado."
+		)
 	if port == 11434 or "ollama" in host or host in ("127.0.0.1", "localhost"):
 		return (
 			"Local (Ollama): when the endpoint runs on this server or your LAN, "

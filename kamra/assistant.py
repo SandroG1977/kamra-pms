@@ -807,6 +807,48 @@ def _system_prompt(property: str, settings, lang: str | None = None) -> str:
 	return base + "\n" + module + extra + _reply_language(lang)
 
 
+def is_irca_enabled(property: str | None = None) -> bool:
+	"""Check if UnitHOS IRC-A agent ('de fábrica') is enabled for this specific tenant/property."""
+	# 1. Tenant-specific override from Property's AI Assistant Settings
+	if property:
+		try:
+			s = _settings(property)
+			if s:
+				base = (s.base_url or "").strip().lower()
+				api_key = s.get_password("api_key", raise_exception=False)
+				# Explicit "De Fábrica" configuration:
+				if "irca" in base or "unithos" in base:
+					return True
+				# Explicit BYOK configuration: user entered their own API key and enabled it
+				if s.enabled and api_key and not ("irca" in base or "unithos" in base):
+					return False
+		except Exception:
+			pass
+
+	# 2. Frappe multi-tenant site-level configuration (site_config.json per tenant domain)
+	try:
+		if hasattr(frappe, "conf") and frappe.conf and "use_irca_agent" in frappe.conf:
+			return str(frappe.conf.get("use_irca_agent")).lower() in ("true", "1", "yes")
+	except Exception:
+		pass
+
+	# 3. Global environment fallback
+	return os.getenv("USE_IRCA_AGENT", "true").lower() in ("true", "1", "yes")
+
+
+def is_request_from_irca() -> bool:
+	"""Check if the current request originated from the IRC-A network (anti-loop)."""
+	try:
+		if getattr(frappe.local, "request", None):
+			return (
+				frappe.get_request_header("X-From-IRCA") == "true"
+				or bool(getattr(frappe.local, "form_dict", {}).get("from_irca"))
+			)
+	except Exception:
+		pass
+	return False
+
+
 @frappe.whitelist()
 def assistant_status(property: str):
 	from kamra.authz import assert_property_access
@@ -816,12 +858,18 @@ def assistant_status(property: str):
 	# Never return the key - only a masked tail so admins can confirm one is set.
 	key_hint = ("••••" + key[-4:]) if key and len(key) >= 4 else None
 	base = (s.base_url if s else None) or "https://api.openai.com/v1"
+
+	irca_on = is_irca_enabled(property)
+	has_byok = bool(s and s.enabled and key)
+	is_enabled = bool(irca_on or has_byok)
+
 	return {
-		"enabled": bool(s and s.enabled and key),
-		"model": (s.model if s else None) or "gpt-4o-mini",
+		"enabled": is_enabled,
+		"mode": "factory" if irca_on else ("byok" if has_byok else "none"),
+		"model": (s.model if (s and has_byok and not irca_on) else None) or ("UnitHOS Agente Empleado" if irca_on else "gpt-4o-mini"),
 		"base_url": base,
 		"key_hint": key_hint,
-		"processor_disclosure": processor_disclosure(base),
+		"processor_disclosure": "UnitHOS Copilot (De Fábrica)" if (irca_on and not has_byok) else processor_disclosure(base),
 		"redact_guest_contact_details": bool(
 			cint(s.redact_guest_contact_details) if s else 1),
 	}
@@ -830,6 +878,13 @@ def assistant_status(property: str):
 # Presets for Settings → AI assistant. All speak OpenAI Chat Completions.
 # Claude Desktop is a different path (MCP) — not an Anthropic key here.
 AI_PROVIDER_PRESETS = (
+	{
+		"id": "unithos",
+		"label": "UnitHOS Copilot (De Fábrica / Agente Empleado)",
+		"base_url": "irca://gateway",
+		"model": "UnitHOS Agente Empleado",
+		"hint": "Incluido de fábrica. Conectado al Agente Empleado UnitHOS sin requerir clave externa.",
+	},
 	{
 		"id": "openai",
 		"label": "OpenAI",
@@ -903,6 +958,33 @@ def test_connection(property: str, base_url: str | None = None,
 	import time
 
 	s = _settings(property)
+	base = (base_url or (s.base_url if s else None)
+	        or "https://api.openai.com/v1").rstrip("/")
+
+	if base.startswith("irca") or base == "irca://gateway":
+		gateway_url = os.getenv("IRCA_GATEWAY_URL", "http://host.docker.internal:8000").rstrip("/")
+		t0 = time.monotonic()
+		try:
+			r = requests.get(f"{gateway_url}/health", timeout=5)
+			if r.status_code == 200:
+				return {
+					"ok": True,
+					"reply": "UnitHOS Agente Empleado operativo",
+					"latency_ms": int((time.monotonic() - t0) * 1000),
+					"status": 200,
+				}
+			return {
+				"ok": False,
+				"error": f"Gateway error ({r.status_code})",
+				"status": r.status_code,
+			}
+		except Exception as e:
+			return {
+				"ok": False,
+				"error": f"No se pudo contactar al Gateway IRC-A: {e}",
+				"status": 502,
+			}
+
 	key = (api_key or "").strip() or (
 		s.get_password("api_key", raise_exception=False) if s else None)
 	if not key:
@@ -913,8 +995,6 @@ def test_connection(property: str, base_url: str | None = None,
 			"OpenAI-compatible Chat Completions only. Use Connect Claude "
 			"(MCP) on Kamra Agent, or put Claude behind OpenRouter.")
 
-	base = (base_url or (s.base_url if s else None)
-	        or "https://api.openai.com/v1").rstrip("/")
 	mdl = model or (s.model if s else None) or "gpt-4o-mini"
 	headers = {"Authorization": f"Bearer {key}",
 	           "Content-Type": "application/json"}
@@ -1314,7 +1394,7 @@ def _tool_json_for_provider(result, settings):
 
 @traceable(run_type="chain", name="UnitHOS IRC-A Gateway Call")
 def _ask_via_irca(property: str, messages: list):
-	"""Query the IRC-A network via Gateway /invoke endpoint."""
+	"""Query the IRC-A network via Gateway /invoke endpoint directed to Agente Empleado."""
 	gateway_url = os.getenv("IRCA_GATEWAY_URL", "http://host.docker.internal:8000").rstrip("/")
 	if not messages:
 		return None
@@ -1327,31 +1407,38 @@ def _ask_via_irca(property: str, messages: list):
 	if len(messages) > 1:
 		history_lines = []
 		for m in messages[:-1][-6:]:
-			role_label = "Huésped" if m.get("role") == "user" else "Asistente"
+			role_label = "Empleado" if m.get("role") == "user" else "Asistente"
 			content_text = m.get("content", "").strip()
 			if content_text:
 				history_lines.append(f"{role_label}: {content_text}")
 		context_block = "\n".join(history_lines)
-		query = f"[Contexto de la conversación:\n{context_block}]\n\nConsulta actual del huésped: {last_query}"
+		query = f"[Contexto de la conversación:\n{context_block}]\n\nInstrucción del empleado: {last_query}"
 	else:
 		query = last_query
 
-	user_id = getattr(getattr(frappe, "session", None), "user", None) or "guest"
+	user_id = getattr(getattr(frappe, "session", None), "user", None) or "staff"
 	prop_key = frappe.scrub(property or "default")
 	session_id = f"pms-session-{user_id}-{prop_key}"
+
+	target_agent = os.getenv("IRCA_EMPLOYEE_AGENT_ID", "agente-empleado")
 
 	try:
 		resp = requests.post(
 			f"{gateway_url}/invoke",
-			params={"query": query},
+			params={
+				"query": query,
+				"target_node": target_agent
+			},
 			headers={
-				"x-channels": "#tier-1,#pms,#reservas,#operaciones,atencion",
+				"x-channels": "#tier-1,#pms,#reservas,#operaciones,gerencia",
 				"x-node-id": "unithos-pms-ui"
 			},
 			json={
 				"property": property,
 				"session_id": session_id,
-				"context_id": session_id
+				"context_id": session_id,
+				"target_node": target_agent,
+				"tenant_id": property
 			},
 			timeout=25
 		)
@@ -1393,25 +1480,24 @@ def ask(property: str, messages, lang: str | None = None):
 	if isinstance(messages, str):
 		messages = frappe.parse_json(messages)
 
-	# Route to IRC-A network if enabled, UNLESS the request originated from IRC-A itself (loop prevention)
-	is_from_irca = (
-		frappe.get_request_header("X-From-IRCA") == "true"
-		or bool(frappe.form_dict.get("from_irca"))
-	)
-	use_irca = os.getenv("USE_IRCA_AGENT", "true").lower() in ("true", "1", "yes")
-	if use_irca and not is_from_irca:
+	# Route to IRC-A network if enabled ("de fábrica"), UNLESS the request originated from IRC-A itself (anti-loop)
+	irca_on = is_irca_enabled(property)
+	if irca_on and not is_request_from_irca():
 		irca_res = _ask_via_irca(property, messages)
 		if irca_res:
 			return irca_res
 
 	s = _settings(property)
-	if not (s and s.enabled):
-		frappe.throw("The AI assistant is not enabled for this property - "
-		             "an admin can switch it on under Settings.")
-	api_key = s.get_password("api_key", raise_exception=False)
-	if not api_key:
-		frappe.throw("No API key configured. Add your provider's key under "
-		             "Settings → AI assistant.")
+	api_key = s.get_password("api_key", raise_exception=False) if s else None
+	has_byok = bool(s and s.enabled and api_key)
+
+	if not has_byok:
+		if irca_on:
+			frappe.throw("El Agente Empleado no pudo responder en este momento. Verifique la conexión con el Gateway IRC-A.")
+		if not (s and s.enabled):
+			frappe.throw("The AI assistant is not enabled for this property - an admin can switch it on under Settings.")
+		if not api_key:
+			frappe.throw("No API key configured. Add your provider's key under Settings → AI assistant.")
 	if isinstance(messages, str):
 		messages = frappe.parse_json(messages)
 
@@ -1483,13 +1569,9 @@ def ask_stream(property: str, messages, lang: str | None = None):
 	if isinstance(messages, str):
 		messages = frappe.parse_json(messages)
 
-	# Route to IRC-A network if enabled, UNLESS the request originated from IRC-A itself (loop prevention)
-	is_from_irca = (
-		frappe.get_request_header("X-From-IRCA") == "true"
-		or bool(frappe.form_dict.get("from_irca"))
-	)
-	use_irca = os.getenv("USE_IRCA_AGENT", "true").lower() in ("true", "1", "yes")
-	if use_irca and not is_from_irca:
+	# Route to IRC-A network if enabled ("de fábrica"), UNLESS the request originated from IRC-A itself (anti-loop)
+	irca_on = is_irca_enabled(property)
+	if irca_on and not is_request_from_irca():
 		irca_res = _ask_via_irca(property, messages)
 		if irca_res and irca_res.get("reply"):
 			reply_text = irca_res["reply"]
@@ -1506,11 +1588,22 @@ def ask_stream(property: str, messages, lang: str | None = None):
 			return Response(gen_irca(), mimetype="text/event-stream")
 
 	s = _settings(property)
-	if not (s and s.enabled):
-		frappe.throw("The AI assistant is not enabled for this property.")
-	api_key = s.get_password("api_key", raise_exception=False)
-	if not api_key:
-		frappe.throw("No API key configured - Settings → AI assistant.")
+	api_key = s.get_password("api_key", raise_exception=False) if s else None
+	has_byok = bool(s and s.enabled and api_key)
+
+	if not has_byok:
+		if irca_on:
+			return Response(
+				_sse("error", {
+					"message": "El Agente Empleado no pudo responder en este momento. Verifique la conexión con el Gateway IRC-A.",
+					"code": "irca_error"
+				}) + _sse("done", {}),
+				mimetype="text/event-stream"
+			)
+		if not (s and s.enabled):
+			frappe.throw("The AI assistant is not enabled for this property.")
+		if not api_key:
+			frappe.throw("No API key configured - Settings → AI assistant.")
 	if isinstance(messages, str):
 		messages = frappe.parse_json(messages)
 
@@ -1674,13 +1767,9 @@ def help_ask(property: str, messages):
 	if isinstance(messages, str):
 		messages = frappe.parse_json(messages)
 
-	# Route to IRC-A network if enabled, UNLESS the request originated from IRC-A itself (loop prevention)
-	is_from_irca = (
-		frappe.get_request_header("X-From-IRCA") == "true"
-		or bool(frappe.form_dict.get("from_irca"))
-	)
-	use_irca = os.getenv("USE_IRCA_AGENT", "true").lower() in ("true", "1", "yes")
-	if use_irca and not is_from_irca:
+	# Route to IRC-A network if enabled ("de fábrica"), UNLESS the request originated from IRC-A itself (anti-loop)
+	irca_on = is_irca_enabled(property)
+	if irca_on and not is_request_from_irca():
 		irca_res = _ask_via_irca(property, messages)
 		if irca_res and irca_res.get("reply"):
 			reply_text = irca_res["reply"]
@@ -1697,11 +1786,22 @@ def help_ask(property: str, messages):
 			return Response(gen_irca(), mimetype="text/event-stream")
 
 	s = _settings(property)
-	if not (s and s.enabled):
-		frappe.throw("The AI assistant is not enabled for this property.")
-	api_key = s.get_password("api_key", raise_exception=False)
-	if not api_key:
-		frappe.throw("No API key configured - Settings → AI assistant.")
+	api_key = s.get_password("api_key", raise_exception=False) if s else None
+	has_byok = bool(s and s.enabled and api_key)
+
+	if not has_byok:
+		if irca_on:
+			return Response(
+				_sse("error", {
+					"message": "El Agente Empleado no pudo responder en este momento. Verifique la conexión con el Gateway IRC-A.",
+					"code": "irca_error"
+				}) + _sse("done", {}),
+				mimetype="text/event-stream"
+			)
+		if not (s and s.enabled):
+			frappe.throw("The AI assistant is not enabled for this property.")
+		if not api_key:
+			frappe.throw("No API key configured - Settings → AI assistant.")
 	if isinstance(messages, str):
 		messages = frappe.parse_json(messages)
 	base = (s.base_url or "https://api.openai.com/v1").rstrip("/")
