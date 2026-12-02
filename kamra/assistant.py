@@ -1488,7 +1488,7 @@ def ask(property: str, messages, lang: str | None = None):
 			return irca_res
 
 	s = _settings(property)
-	api_key = s.get_password("api_key", raise_exception=False) if s else None
+	api_key = (s.get_password("api_key", raise_exception=False) if s else None) or os.getenv("OPENAI_API_KEY")
 	has_byok = bool(s and s.enabled and api_key)
 
 	if not has_byok:
@@ -1504,8 +1504,16 @@ def ask(property: str, messages, lang: str | None = None):
 	system = _system_prompt(property, s, lang)
 	convo = [{"role": "system", "content": system}] + list(messages)
 
-	base = (s.base_url or "https://api.openai.com/v1").rstrip("/")
-	model = s.model or "gpt-4o-mini"
+	raw_base = (s.base_url or "").strip() if s else ""
+	if not raw_base or "irca" in raw_base.lower() or "unithos" in raw_base.lower():
+		base = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+	else:
+		base = raw_base.rstrip("/")
+	raw_model = (s.model or "").strip() if s else ""
+	if not raw_model or "unithos" in raw_model.lower() or "agente" in raw_model.lower():
+		model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+	else:
+		model = raw_model
 	headers = {"Authorization": f"Bearer {api_key}",
 	           "Content-Type": "application/json"}
 	actions = []
@@ -1588,7 +1596,7 @@ def ask_stream(property: str, messages, lang: str | None = None):
 			return Response(gen_irca(), mimetype="text/event-stream")
 
 	s = _settings(property)
-	api_key = s.get_password("api_key", raise_exception=False) if s else None
+	api_key = (s.get_password("api_key", raise_exception=False) if s else None) or os.getenv("OPENAI_API_KEY")
 	has_byok = bool(s and s.enabled and api_key)
 
 	if not has_byok:
@@ -1607,8 +1615,16 @@ def ask_stream(property: str, messages, lang: str | None = None):
 	if isinstance(messages, str):
 		messages = frappe.parse_json(messages)
 
-	base = (s.base_url or "https://api.openai.com/v1").rstrip("/")
-	model = s.model or "gpt-4o-mini"
+	raw_base = (s.base_url or "").strip() if s else ""
+	if not raw_base or "irca" in raw_base.lower() or "unithos" in raw_base.lower():
+		base = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+	else:
+		base = raw_base.rstrip("/")
+	raw_model = (s.model or "").strip() if s else ""
+	if not raw_model or "unithos" in raw_model.lower() or "agente" in raw_model.lower():
+		model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+	else:
+		model = raw_model
 	headers = {"Authorization": f"Bearer {api_key}",
 	           "Content-Type": "application/json"}
 	system = _system_prompt(property, s, lang)
