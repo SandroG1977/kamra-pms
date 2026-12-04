@@ -349,3 +349,44 @@ class HolidayPackageTestCase(AuditTestCase):
 		self.assertEqual(n["package"]["ota_rate"], 1300.0)
 		self.assertEqual(n["package"]["package_nights"], 3)
 		self.assertEqual(n["package"]["extra_night_price"], 500.0)
+
+	def test_mcp_list_and_update_holiday_package(self):
+		"""Official MCP/API endpoints list_holiday_packages & update_holiday_package persist changes and match spelling variants."""
+		from kamra import api
+		from kamra.mcp_tools import BY_NAME
+
+		self.assertIn("list_holiday_packages", BY_NAME)
+		self.assertIn("update_holiday_package", BY_NAME)
+		self.assertTrue(BY_NAME["update_holiday_package"].mutating)
+
+		pkg = self.make_package(
+			package_name="Revellión",
+			package_nights=3,
+			price_2_pax=1850,
+			price_3_pax=2500,
+			price_4_pax=3000,
+		)
+
+		listed = api.list_holiday_packages(PROP_A)
+		self.assertTrue(any(p["name"] == pkg.name for p in listed["packages"]))
+
+		# Update using common spelling variant "Pacote Reveillon"
+		res = api.update_holiday_package(
+			PROP_A,
+			package="Pacote Reveillon",
+			package_nights=3,
+			price_2_pax=2100,
+			price_3_pax=2800,
+			price_4_pax=3500,
+			reason="Reajuste de pacote pelo gestor",
+		)
+		self.assertTrue(res["updated"])
+		self.assertEqual(res["package"], pkg.name)
+		self.assertEqual(res["after"]["price_2_pax"], 2100.0)
+		self.assertEqual(res["after"]["price_3_pax"], 2800.0)
+		self.assertEqual(res["after"]["price_4_pax"], 3500.0)
+
+		pkg.reload()
+		self.assertEqual(float(pkg.price_2_pax), 2100.0)
+		self.assertEqual(float(pkg.price_3_pax), 2800.0)
+		self.assertEqual(float(pkg.price_4_pax), 3500.0)

@@ -1155,6 +1155,52 @@ TOOLS: tuple[ToolSpec, ...] = (
 		group="Revenue",
 	),
 	_t(
+		"list_holiday_packages",
+		"api.list_holiday_packages",
+		"""List all Holiday Packages (closed holiday packages like Réveillon,
+		Carnaval, Páscoa) configured for this property, including package IDs,
+		dates, package_nights, and tiered occupancy rates (price_1_pax through
+		price_5_pax, extra_adult_price, child_price).""",
+		{
+			"include_disabled": _p("boolean", "Include disabled packages (default false)."),
+		},
+		property=True,
+		mutating=False,
+		group="Revenue",
+	),
+	_t(
+		"update_holiday_package",
+		"api.update_holiday_package",
+		"""Update rates, duration (package_nights), dates, or terms of an
+		existing Holiday Package (e.g. PKG-00013 / Revellión / Carnaval).
+		Accepts either the package ID or package name (accent/spelling tolerant)
+		and updates only the provided fields. Returns before and after values.""",
+		{
+			"package": _p("string", "Holiday Package ID (e.g. PKG-00013) or package name (e.g. Revellión, Réveillon, Carnaval)."),
+			"package_nights": _p("integer", "Number of nights included in the package (e.g. 3)."),
+			"price_1_pax": _p("number", "Package total price for 1 guest (Single)."),
+			"price_2_pax": _p("number", "Package total price for 2 guests (Casal / Double / Base)."),
+			"price_3_pax": _p("number", "Package total price for 3 guests (Triplo / Triple)."),
+			"price_4_pax": _p("number", "Package total price for 4 guests (Quádruplo / Quadruple)."),
+			"price_5_pax": _p("number", "Package total price for 5 guests (Quíntuplo)."),
+			"extra_adult_price": _p("number", "Extra adult package rate."),
+			"child_price": _p("number", "Child package rate."),
+			"extra_night_percent": _p("number", "Extra night rate percentage."),
+			"extra_night_price": _p("number", "Fixed override for extra night rate."),
+			"ota_daily_rate": _p("number", "Nightly rate pushed to OTAs."),
+			"advance_percent": _p("number", "Advance deposit percentage (0-100)."),
+			"start_date": _p("string", "First night covered by the package (YYYY-MM-DD)."),
+			"end_date": _p("string", "Last night covered by the package inclusive (YYYY-MM-DD)."),
+			"inclusions": _p("string", "Package inclusions text."),
+			"disabled": _p("boolean", "Disable or enable the package."),
+			"reason": _p("string", "Reason for the audit log."),
+		},
+		required=("package",),
+		property=True,
+		mutating=True,
+		group="Revenue",
+	),
+	_t(
 		"occupancy_on_books",
 		"api.occupancy_on_books",
 		"""Occupancy on the books per night for a date range (both dates
@@ -2660,7 +2706,7 @@ DESTRUCTIVE = frozenset({
 # set-to-value, once per business date)
 IDEMPOTENT = frozenset({
 	"create_booking", "create_itinerary", "add_to_waitlist", "pickup_group_room", "set_late_arrival",
-	"set_room_hk_status", "set_room_rate", "run_night_audit", "rebuild_audit_pack",
+	"set_room_hk_status", "set_room_rate", "update_holiday_package", "run_night_audit", "rebuild_audit_pack",
 	"assign_rooms_apply", "open_guest_bills",
 	"create_ar_account", "update_ar_account", "record_ar_payment",
 	"guest_hold_booking", "guest_confirm_booking",
