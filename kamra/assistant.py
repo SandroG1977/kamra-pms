@@ -51,7 +51,7 @@ from kamra.llm_compat import chat_payload, retry_chat_payload
 from kamra.mcp_tools import (MEAL_PLAN_PARAM,
                              RATE_PLAN_PARAM, ROOM_TYPE_PARAM, is_replay)
 
-MAX_TOOL_ROUNDS = 6
+MAX_TOOL_ROUNDS = 10
 TIMEOUT = 60
 OUT_OF_CREDIT = ("Your AI key is out of credit. Top it up with your provider "
                  "or change the key in Settings > AI assistant.")
@@ -1554,8 +1554,35 @@ def ask(property: str, messages, lang: str | None = None):
 			              "tool_call_id": call["id"],
 			              "content": _tool_json_for_provider(result, s)})
 
-	return {"reply": "I hit my tool-call limit for one question - "
-	                 "try breaking it into smaller steps.",
+	# Tool-call limit reached: run one final synthesis pass WITHOUT tools so the
+	# model summarizes what it already gathered or asks for missing information
+	# instead of discarding work.
+	try:
+		synth_convo = list(convo) + [{
+			"role": "user",
+			"content": (
+				"You have reached the tool-call limit for this turn. "
+				"Do NOT call more tools. Briefly summarize what you found so far "
+				"and ask the user to clarify or provide any missing details needed to proceed."
+			),
+		}]
+		final_res = _llm_call(
+			model, synth_convo, None, base, headers,
+			chat_payload(model, synth_convo, temperature=0.2)
+		)
+		if "error" not in final_res:
+			final_reply = ((final_res.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+			if final_reply.strip():
+				return {
+					"reply": final_reply.strip() + _missing_refs(final_reply),
+					"actions": actions,
+					"cards": _turn_cards(),
+				}
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "Kamra Assistant: final synthesis after MAX_TOOL_ROUNDS failed")
+
+	return {"reply": "Atingi o limite de consultas para uma única pergunta. "
+	                 "Por favor, informe o que deseja fazer primeiro ou envie os dados que faltam.",
 	        "actions": actions}
 
 
