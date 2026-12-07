@@ -264,10 +264,25 @@ EXTRA_TOOLS = {
 		{"folio": {"type": "string"}}, False, True),
 	"set_room_rate": (
 		"set_room_rate",
-		"Set a nightly rate for a room type over dates. Owner guardrails apply - give a reason.",
+		"Set a nightly rate for a room type over dates (optional days_of_week). Upserts matching date+days rule. Owner guardrails apply - give a reason.",
 		{"room_type": ROOM_TYPE_PARAM, "start_date": {"type": "string"},
 		 "end_date": {"type": "string"}, "rate": {"type": "number"},
-		 "reason": {"type": "string"}}, True, True),
+		 "days_of_week": {"type": "string"}, "reason": {"type": "string"}}, True, True),
+	"list_hurdle_rates": (
+		"hurdle_rates",
+		"List active demand-based pricing / hurdle rate tiers (occupancy_from %, room_type, premium_pct %, min_rate).",
+		{}, True, False),
+	"save_hurdle_rate": (
+		"save_hurdle_rate",
+		"Create or update a demand-based pricing / hurdle rate tier (when occupancy >= occupancy_from %, apply +premium_pct % and optional min_rate floor). Upserts matching (room_type, occupancy_from).",
+		{"occupancy_from": {"type": "number"}, "premium_pct": {"type": "number"},
+		 "min_rate": {"type": "number"}, "room_type": {"type": "string"},
+		 "name": {"type": "string"}}, True, True),
+	"delete_hurdle_rate": (
+		"delete_hurdle_rate",
+		"Delete an active demand-based pricing / hurdle rate tier by name or by (occupancy_from, optional room_type).",
+		{"name": {"type": "string"}, "occupancy_from": {"type": "number"},
+		 "room_type": {"type": "string"}}, True, True),
 	"list_holiday_packages": (
 		"list_holiday_packages",
 		"List all Holiday Packages (e.g. Réveillon, Carnaval, Páscoa) with IDs, dates, package_nights, and tiered rates (price_1_pax..price_5_pax).",
@@ -1069,7 +1084,8 @@ TOOL_CHANNELS = {
 	"reservas": {
 		"availability", "quote", "booking_options", "create_booking",
 		"find_reservations", "stay_detail", "cancellation_preview", "cancel_booking",
-		"set_room_rate", "list_holiday_packages", "update_holiday_package"
+		"set_room_rate", "list_hurdle_rates", "save_hurdle_rate", "delete_hurdle_rate",
+		"list_holiday_packages", "update_holiday_package"
 	},
 	"housekeeping": {
 		"hk_queue", "hk_update_task", "set_room_hk_status", "raise_ticket"
