@@ -349,8 +349,8 @@ function AppSwitcher({ apps, current }: { apps: AppDef[]; current: AppDef }) {
                 <a
                   key={app.app_id}
                   href={app.url}
-                  target="_blank"
-                  rel="noreferrer"
+                  target={app.url.startsWith("/") ? undefined : "_blank"}
+                  rel={app.url.startsWith("/") ? undefined : "noreferrer"}
                   onClick={() => setOpen(false)}
                   className="flex flex-col items-center gap-1.5 rounded-md px-1.5 py-2.5 text-center transition-colors hover:bg-zinc-50"
                 >

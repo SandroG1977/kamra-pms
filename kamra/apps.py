@@ -442,8 +442,21 @@ def my_apps() -> list[dict]:
 	rows = frappe.get_all("Kamra App", filters={"status": "Paired", "show_in_switcher": 1},
 	                      fields=["name", "app_name", "icon", "url", "roles"],
 	                      order_by="app_name asc")
-	return [{"app_id": r.name, "name": r.app_name, "icon": r.icon, "url": r.url}
+	apps = [{"app_id": r.name, "name": r.app_name, "icon": r.icon, "url": r.url}
 	        for r in rows if admin or roles & set(sa._parse(r.roles))]
+	if "crm" in frappe.get_installed_apps():
+		try:
+			from crm.api import check_app_permission
+			if check_app_permission():
+				apps.insert(0, {
+					"app_id": "unithos-crm",
+					"name": "UnitHOS CRM",
+					"icon": "/assets/crm/images/logo.svg",
+					"url": "/crm",
+				})
+		except Exception:
+			pass
+	return apps
 
 
 # --- what a paired app may read -------------------------------------------------------
