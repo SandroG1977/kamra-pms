@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hmac
 import json
+from urllib.parse import unquote
 
 import frappe
 from werkzeug.wrappers import Response
@@ -252,7 +253,7 @@ def _api_key(request):
 
 	from kamra.authz import restricted_properties
 	allowed = restricted_properties(user)
-	wanted = (request.headers.get("X-Kamra-Property") or "").strip()
+	wanted = unquote((request.headers.get("X-Kamra-Property") or "").strip()).strip()
 	if wanted:
 		if (allowed is not None and wanted not in allowed) or \
 				not frappe.db.exists("Property", wanted):
