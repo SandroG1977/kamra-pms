@@ -567,10 +567,18 @@ def create_holiday_package(
 	inclusions: str | None = None,
 	priority: int | None = None,
 	disabled: int | bool | None = None,
+	allow_duplicate_name: int | bool = False,
 	reason: str = "",
 ):
 	"""Create a new Holiday Package for a property (e.g. Semana Santa, Carnaval, Réveillon)."""
 	from frappe.utils import getdate
+
+	def _parse_bool(val, default: int) -> int:
+		if val is None or val == "":
+			return default
+		if isinstance(val, str):
+			return 1 if val.strip().lower() in ("1", "true", "yes", "sim", "si") else 0
+		return 1 if bool(val) else 0
 
 	pkg_name = str(package_name or "").strip()
 	sd_raw = str(start_date or "").strip()
@@ -597,13 +605,24 @@ def create_holiday_package(
 	existing_rows = frappe.get_all(
 		"Holiday Package",
 		filters={"property": property, "disabled": 0},
-		fields=["name", "package_name", "room_type", "start_date", "end_date"],
+		fields=[
+			"name", "package_name", "property", "room_type", "start_date", "end_date",
+			"package_nights", "minimum_nights", "price_1_pax", "price_2_pax",
+			"price_3_pax", "price_4_pax", "price_5_pax", "extra_adult_price",
+			"child_price", "extra_night_percent", "extra_night_price",
+			"ota_strategy", "ota_daily_rate", "advance_percent",
+			"non_refundable", "inclusions", "priority", "disabled",
+		],
+		order_by="start_date asc, priority desc",
 	)
 	target_norm = _norm_package_text(pkg_name)
-	for row in existing_rows:
+	same_name_rows = [
+		row for row in existing_rows
+		if _norm_package_text(row.get("package_name") or "") == target_norm
+	]
+	for row in same_name_rows:
 		if (
-			_norm_package_text(row.get("package_name") or "") == target_norm
-			and (row.get("room_type") or None) == (resolved_rt or None)
+			(row.get("room_type") or None) == (resolved_rt or None)
 			and str(row.get("start_date") or "") == str(sd)
 			and str(row.get("end_date") or "") == str(ed)
 		):
@@ -612,16 +631,25 @@ def create_holiday_package(
 				"Use update_holiday_package to modify it."
 			)
 
+	if same_name_rows and not _parse_bool(allow_duplicate_name, 0):
+		return {
+			"created": False,
+			"conflict": True,
+			"conflict_type": "duplicate_package_name",
+			"package_name": pkg_name,
+			"property": property,
+			"existing_packages": [_serialize_holiday_package(r) for r in same_name_rows],
+			"message": (
+				f"Active Holiday Package(s) named '{pkg_name}' already exist for '{property}' "
+				f"({', '.join(r['name'] for r in same_name_rows)}). "
+				"Ask the user whether to edit an existing package (update_holiday_package with its ID) "
+				"or create a new one anyway (create_holiday_package with allow_duplicate_name=true)."
+			),
+		}
+
 	strategy = str(ota_strategy).strip() if (ota_strategy is not None and str(ota_strategy).strip()) else "Markup"
 	if strategy not in ("Markup", "Stop Sell", "None"):
 		frappe.throw(f"Invalid ota_strategy '{strategy}'. Must be one of: Markup, Stop Sell, None.")
-
-	def _parse_bool(val, default: int) -> int:
-		if val is None or val == "":
-			return default
-		if isinstance(val, str):
-			return 1 if val.strip().lower() in ("1", "true", "yes", "sim", "si") else 0
-		return 1 if bool(val) else 0
 
 	doc_fields: dict = {
 		"doctype": "Holiday Package",

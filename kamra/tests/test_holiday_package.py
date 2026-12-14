@@ -423,6 +423,34 @@ class HolidayPackageTestCase(AuditTestCase):
 		listed = api.list_holiday_packages(PROP_A)
 		self.assertTrue(any(p["name"] == res["package"] for p in listed["packages"]))
 
+		# Same name with different dates triggers conflict unless allow_duplicate_name=True
+		sd2 = add_days(ed, 10)
+		ed2 = add_days(ed, 12)
+		conflict = api.create_holiday_package(
+			PROP_A,
+			package_name="Semana Santa",
+			start_date=sd2,
+			end_date=ed2,
+			price_2_pax=1400,
+		)
+		self.assertFalse(conflict["created"])
+		self.assertTrue(conflict["conflict"])
+		self.assertEqual(conflict["conflict_type"], "duplicate_package_name")
+		self.assertTrue(any(p["name"] == res["package"] for p in conflict["existing_packages"]))
+
+		# Explicit confirmation creates a distinct second package
+		res2 = api.create_holiday_package(
+			PROP_A,
+			package_name="Semana Santa",
+			start_date=sd2,
+			end_date=ed2,
+			price_2_pax=1400,
+			allow_duplicate_name=True,
+		)
+		self.assertTrue(res2["created"])
+		self.assertNotEqual(res2["package"], res["package"])
+
+		# Exact duplicate (same name + room_type + start_date + end_date) still throws
 		with self.assertRaises(frappe.ValidationError):
 			api.create_holiday_package(
 				PROP_A,
@@ -430,4 +458,5 @@ class HolidayPackageTestCase(AuditTestCase):
 				start_date=sd,
 				end_date=ed,
 				price_2_pax=1200,
+				allow_duplicate_name=True,
 			)

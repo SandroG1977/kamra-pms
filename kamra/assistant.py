@@ -289,7 +289,7 @@ EXTRA_TOOLS = {
 		{"include_disabled": {"type": "boolean"}}, True, False),
 	"create_holiday_package": (
 		"create_holiday_package",
-		"Create a new Holiday Package (e.g. Semana Santa, Carnaval, Réveillon) with package_name, start_date, end_date, price_2_pax (base), package_nights, and optional tiered occupancy rates.",
+		"Create a new Holiday Package (e.g. Semana Santa, Carnaval, Réveillon) with package_name, start_date, end_date, price_2_pax (base), package_nights, and optional tiered occupancy rates. If a package with the same name already exists, ask the user whether to edit it (update_holiday_package) or create a new one (allow_duplicate_name=true).",
 		{"package_name": {"type": "string"}, "start_date": {"type": "string"},
 		 "end_date": {"type": "string"}, "price_2_pax": {"type": "number"},
 		 "package_nights": {"type": "integer"}, "room_type": {"type": "string"},
@@ -300,7 +300,8 @@ EXTRA_TOOLS = {
 		 "ota_strategy": {"type": "string"}, "ota_daily_rate": {"type": "number"},
 		 "advance_percent": {"type": "number"}, "non_refundable": {"type": "boolean"},
 		 "inclusions": {"type": "string"}, "priority": {"type": "integer"},
-		 "disabled": {"type": "boolean"}, "reason": {"type": "string"}}, True, True),
+		 "disabled": {"type": "boolean"}, "allow_duplicate_name": {"type": "boolean"},
+		 "reason": {"type": "string"}}, True, True),
 	"update_holiday_package": (
 		"update_holiday_package",
 		"Update an existing Holiday Package's rates (price_1_pax..price_5_pax, extra_adult_price, child_price), package_nights, dates, or terms. Always report the exact updated values returned.",

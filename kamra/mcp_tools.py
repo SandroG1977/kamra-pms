@@ -1227,8 +1227,11 @@ TOOLS: tuple[ToolSpec, ...] = (
 		"api.create_holiday_package",
 		"""Create a new Holiday Package (e.g. Semana Santa, Carnaval, Réveillon)
 		for this property with date range, duration (package_nights), and
-		tiered occupancy pricing (price_2_pax required as base rate). Rejects
-		exact duplicates so update_holiday_package can be used for edits.""",
+		tiered occupancy pricing (price_2_pax required as base rate). If an active
+		package with the same name already exists and allow_duplicate_name is
+		false, returns conflict: true with existing_packages without creating so
+		the caller can ask the user whether to edit (update_holiday_package) or
+		create a new one (allow_duplicate_name=true). Rejects exact duplicates.""",
 		{
 			"package_name": _p("string", description="Holiday Package name (e.g. Semana Santa, Carnaval, Réveillon)."),
 			"start_date": _p("string", description="First night covered by the package (YYYY-MM-DD)."),
@@ -1251,6 +1254,7 @@ TOOLS: tuple[ToolSpec, ...] = (
 			"inclusions": _p("string", description="Package inclusions text."),
 			"priority": _p("integer", description="Priority when overlapping seasons/packages (default 20)."),
 			"disabled": _p("boolean", description="Create disabled (default false)."),
+			"allow_duplicate_name": _p("boolean", description="Set true ONLY after the user explicitly confirmed creating a new package despite an existing active package with the same name (default false)."),
 			"reason": _p("string", description="Reason for the audit log."),
 		},
 		required=("package_name", "start_date", "end_date", "price_2_pax"),
