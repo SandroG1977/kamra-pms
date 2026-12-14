@@ -1223,6 +1223,42 @@ TOOLS: tuple[ToolSpec, ...] = (
 		group="Revenue",
 	),
 	_t(
+		"create_holiday_package",
+		"api.create_holiday_package",
+		"""Create a new Holiday Package (e.g. Semana Santa, Carnaval, Réveillon)
+		for this property with date range, duration (package_nights), and
+		tiered occupancy pricing (price_2_pax required as base rate). Rejects
+		exact duplicates so update_holiday_package can be used for edits.""",
+		{
+			"package_name": _p("string", description="Holiday Package name (e.g. Semana Santa, Carnaval, Réveillon)."),
+			"start_date": _p("string", description="First night covered by the package (YYYY-MM-DD)."),
+			"end_date": _p("string", description="Last night covered by the package inclusive (YYYY-MM-DD)."),
+			"price_2_pax": _p("number", description="Package total price for 2 guests (Base / Casal / Double). Required."),
+			"package_nights": _p("integer", description="Number of nights included in the package (default: end_date - start_date + 1)."),
+			"room_type": _p("string", description="Optional Room Type (id, code, or exact name); leave blank for all room types."),
+			"price_1_pax": _p("number", description="Package total price for 1 guest (Single)."),
+			"price_3_pax": _p("number", description="Package total price for 3 guests (Triplo / Triple)."),
+			"price_4_pax": _p("number", description="Package total price for 4 guests (Quádruplo / Quadruple)."),
+			"price_5_pax": _p("number", description="Package total price for 5 guests (Quíntuplo)."),
+			"extra_adult_price": _p("number", description="Extra adult package rate."),
+			"child_price": _p("number", description="Child package rate."),
+			"extra_night_percent": _p("number", description="Extra night rate percentage (default 100)."),
+			"extra_night_price": _p("number", description="Fixed override for extra night rate."),
+			"ota_strategy": _p("string", description="OTA strategy: Markup (default), Stop Sell, or None."),
+			"ota_daily_rate": _p("number", description="Nightly rate pushed to OTAs."),
+			"advance_percent": _p("number", description="Advance deposit percentage 0-100 (default 50)."),
+			"non_refundable": _p("boolean", description="Whether bookings are non-refundable (default true)."),
+			"inclusions": _p("string", description="Package inclusions text."),
+			"priority": _p("integer", description="Priority when overlapping seasons/packages (default 20)."),
+			"disabled": _p("boolean", description="Create disabled (default false)."),
+			"reason": _p("string", description="Reason for the audit log."),
+		},
+		required=("package_name", "start_date", "end_date", "price_2_pax"),
+		property=True,
+		mutating=True,
+		group="Revenue",
+	),
+	_t(
 		"update_holiday_package",
 		"api.update_holiday_package",
 		"""Update rates, duration (package_nights), dates, or terms of an

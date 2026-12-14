@@ -390,3 +390,44 @@ class HolidayPackageTestCase(AuditTestCase):
 		self.assertEqual(float(pkg.price_2_pax), 2100.0)
 		self.assertEqual(float(pkg.price_3_pax), 2800.0)
 		self.assertEqual(float(pkg.price_4_pax), 3500.0)
+
+	def test_mcp_create_holiday_package(self):
+		"""MCP/API create_holiday_package creates a new Holiday Package and rejects exact duplicates."""
+		from frappe.utils import add_days
+		from kamra import api
+		from kamra.mcp_tools import BY_NAME
+
+		self.assertIn("create_holiday_package", BY_NAME)
+		self.assertTrue(BY_NAME["create_holiday_package"].mutating)
+
+		sd = add_days(self.day0, 120)
+		ed = add_days(self.day0, 123)
+		res = api.create_holiday_package(
+			PROP_A,
+			package_name="Semana Santa",
+			start_date=sd,
+			end_date=ed,
+			package_nights=4,
+			price_2_pax=1200,
+			price_3_pax=1500,
+			price_4_pax=1800,
+			reason="Creación de paquete para Semana Santa",
+		)
+		self.assertTrue(res["created"])
+		self.assertEqual(res["package_name"], "Semana Santa")
+		self.assertEqual(res["details"]["package_nights"], 4)
+		self.assertEqual(res["details"]["price_2_pax"], 1200.0)
+		self.assertEqual(res["details"]["price_3_pax"], 1500.0)
+		self.assertEqual(res["details"]["price_4_pax"], 1800.0)
+
+		listed = api.list_holiday_packages(PROP_A)
+		self.assertTrue(any(p["name"] == res["package"] for p in listed["packages"]))
+
+		with self.assertRaises(frappe.ValidationError):
+			api.create_holiday_package(
+				PROP_A,
+				package_name="Semana Santa",
+				start_date=sd,
+				end_date=ed,
+				price_2_pax=1200,
+			)
