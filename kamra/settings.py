@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 import frappe
 from frappe import _
 
-from kamra.authz import ADMIN, assert_property_access, require_roles
+from kamra.authz import ADMIN, assert_property_access, require_perm
 
 CACHE_KEY = "kamra_settings"
 
@@ -46,6 +46,7 @@ class Section:
 	title: str
 	description: str
 	settings: tuple
+	countries: tuple = ()  # shown only for a property in one of these; empty = everywhere
 
 
 @dataclass(frozen=True)
@@ -70,7 +71,8 @@ MODULES: tuple[Module, ...] = (
 		editors=("Hotel Admin",), group="organisation",
 		sections=(
 			Section("identity", "Identity", "", (
-				S("property_name", "Property name", store=P),
+				S("property_name", "Property name", store=P,
+				  hint="Renames the property everywhere. The booking page link follows it unless you set your own page address."),
 				S("legal_name", "Legal name", store=P, hint="As registered - printed on invoices."),
 				S("short_code", "Short code", store=P,
 				  hint="2 to 6 letters or digits in allowance voucher numbers (ALW-SR-26-00001). Changing it starts a new voucher series. Invoice numbers keep their own series."),
@@ -93,8 +95,15 @@ MODULES: tuple[Module, ...] = (
 				S("email", "Email", "email", store=P),
 				S("website", "Website", store=P),
 				S("gstin", "Tax registration number", store=P, hint="GSTIN, VAT or TRN - printed on invoices."),
+				S("permit_id", "Permit / registration ID", store=P,
+				  hint="Short-term rental permit or city register number - shown on the public booking page."),
 				S("invoice_footer", "Invoice footer", "textarea", store=P,
 				  hint="Your own lines at the foot of every invoice - e.g. CIN, bank name, account number and IFSC."),
+			)),
+			Section("agent_engines", "Built-in engines", "", (
+				S("agent_engines_paused", "Pause all built-in engines", "check", 0,
+				  hint="On: no engine recommends or acts at this property, whatever its mode. "
+				       "Decisions already made stay as they are."),
 			)),
 		),
 	),
@@ -105,6 +114,14 @@ MODULES: tuple[Module, ...] = (
 			Section("times", "Check-in & check-out", "", (
 				S("checkin_time", "Check-in time", "time", "14:00", P),
 				S("checkout_time", "Check-out time", "time", "11:00", P),
+				S("auto_check_in", "Check in arrivals automatically", "check", 0, P,
+				  hint="For rentals without a reception. A Confirmed stay with a room is checked in on its "
+				       "arrival date at the check-in time. A missing ID, registration or payment does not "
+				       "block it; they stay open on the stay. The night audit then does not mark No Shows - "
+				       "set those by hand."),
+				S("auto_check_out", "Check out departures automatically", "check", 0, P,
+				  hint="On the departure date at the check-out time. A stay with an open balance is not "
+				       "checked out; it is left for staff and flagged."),
 				S("minimum_nights", "Minimum stay", "number", 1, P, min=1, max=60, unit="nights"),
 			)),
 			Section("cancellation", "Cancellation & no-show", "", (
@@ -118,6 +135,9 @@ MODULES: tuple[Module, ...] = (
 				  hint="A guest checking out before the booked date: the stay is shortened and the unused "
 				       "nights are charged at none, one or all of them. Finance or a Hotel Admin can "
 				       "change it for one stay, with a reason."),
+				S("offer_day_use", "Sell day-use (hourly) stays", "check", 1,
+				  hint="Off: the booking screen has no Day use option and every booking is overnight. "
+				       "Day-use stays already booked are kept."),
 				S("day_use_overstay", "Day-use overstay", "select", "Next hour",
 				  options=("Next hour", "Next block", "Full day"),
 				  hint="When a day-use guest stays past the planned checkout time: bill the next hour, "
@@ -165,12 +185,60 @@ MODULES: tuple[Module, ...] = (
 		related=(("Rooms", "/rooms"), ("Room types", "/room-types")),
 		sections=(
 			Section("arrivals", "Arrivals", "Getting guests checked in before they reach the desk.", (
-				S("auto_send_checkin_links", "Send pre-check-in links automatically", "check", 0, P,
-				  hint="Guests arriving soon get their online check-in link each morning."),
-				S("prearrival_horizon_days", "Send links this far ahead", "number", 2, min=1, max=14, unit="days"),
 				S("require_precheckin_for_access", "Require pre-check-in before access details", "check", 0, P),
 				S("access_instructions", "Access instructions", "textarea", store=P,
 				  hint="Door codes, parking, Wi-Fi. Released only after payment, deposit and (if set) pre-check-in."),
+			)),
+			Section("guest_messages", "Guest messages",
+			        "Sent by themselves at each step of the stay, once per stay on each channel. "
+			        "In the text you can use {guest_name}, {property_name}, {booking_ref}, {check_in}, "
+			        "{check_out}, {room}, {checkin_link} and {invoice_number}. On a Meta WhatsApp line, "
+			        "WhatsApp sends the templates named on the WhatsApp connection instead of this text.", (
+				S("msg_confirmation_email", "Booking confirmation by email", "check", 0),
+				S("msg_confirmation_whatsapp", "Booking confirmation on WhatsApp", "check", 1),
+				S("msg_confirmation_subject", "Booking confirmation: subject",
+				  default="Your booking at {property_name} is confirmed"),
+				S("msg_confirmation_text", "Booking confirmation: text", "textarea",
+				  "Hello {guest_name},\n\nYour booking {booking_ref} at {property_name} is confirmed. "
+				  "Arrival {check_in}, departure {check_out}.\n\nSave time at the desk: check in "
+				  "online before you arrive: {checkin_link}\n\nWe look forward to welcoming you."),
+				S("msg_prearrival_email", "Pre-arrival message by email", "check", 0),
+				S("auto_send_checkin_links", "Pre-arrival message on WhatsApp", "check", 0, P),
+				S("prearrival_horizon_days", "Send links this far ahead", "number", 2, min=1, max=14, unit="days",
+				  hint="Guests arriving within this many days who have not checked in online yet get the "
+				       "pre-arrival message each morning."),
+				S("msg_prearrival_subject", "Pre-arrival: subject",
+				  default="Check in online before you arrive at {property_name}"),
+				S("msg_prearrival_text", "Pre-arrival: text", "textarea",
+				  "Hello {guest_name},\n\nWe look forward to seeing you on {check_in}. Check in online "
+				  "now and skip the queue at the desk: {checkin_link}"),
+				S("msg_checkin_email", "Welcome at check-in by email", "check", 0),
+				S("msg_checkin_whatsapp", "Welcome at check-in on WhatsApp", "check", 0),
+				S("msg_checkin_subject", "Check-in welcome: subject", default="Welcome to {property_name}"),
+				S("msg_checkin_text", "Check-in welcome: text", "textarea",
+				  "Hello {guest_name},\n\nWelcome to {property_name}. You are in room {room}. "
+				  "If you need anything during your stay, call the front desk or reply to this message."),
+				S("msg_checkout_email", "Thank-you at check-out by email", "check", 0,
+				  hint="The invoice is attached to the email."),
+				S("msg_checkout_whatsapp", "Thank-you at check-out on WhatsApp", "check", 0),
+				S("msg_checkout_subject", "Check-out thank-you: subject",
+				  default="Thank you for staying at {property_name}"),
+				S("msg_checkout_text", "Check-out thank-you: text", "textarea",
+				  "Hello {guest_name},\n\nThank you for staying with us at {property_name}. We hope to "
+				  "welcome you again soon."),
+			)),
+			Section("recreation_members", "Recreation members",
+			        "A reminder to members before their recreation membership ends, once per "
+			        "membership. In the text you can use {customer_name}, {plan_name}, {ends_on} "
+			        "and {property_name}. The email goes to the customer's email, WhatsApp to their phone.", (
+				S("rec_expiry_email", "Membership ending: email", "check", 0),
+				S("rec_expiry_whatsapp", "Membership ending: WhatsApp", "check", 0),
+				S("rec_expiry_days", "Send it this far ahead", "number", 7, min=1, max=60, unit="days"),
+				S("rec_expiry_subject", "Membership ending: subject",
+				  default="Your membership at {property_name} ends on {ends_on}"),
+				S("rec_expiry_text", "Membership ending: text", "textarea",
+				  "Hello {customer_name},\n\nYour {plan_name} membership at {property_name} ends on "
+				  "{ends_on}. Renew it at the desk to keep coming in."),
 			)),
 			Section("door_locks", "Door locks", "How room keys are issued at check-in and cancelled at check-out.", (
 				S("door_lock_adapter", "Door lock system", "select", "manual",
@@ -194,6 +262,16 @@ MODULES: tuple[Module, ...] = (
 				       "room charge template on the WhatsApp connection. At most one message per bill "
 				       "every 10 minutes; room nights and company bills never send one."),
 			)),
+			Section("after_stay", "After the stay",
+			        "A thank-you the day after departure and a come-back message later, by WhatsApp or email.", (
+				S("guest_outreach", "Thank-you and come-back messages", "select", "Off",
+				  options=("Off", "Draft for review", "Send"),
+				  hint="Only guests who agreed to marketing get them, one per stay. Draft for review: "
+				       "they wait on Guests for staff to send or discard. WhatsApp needs the templates "
+				       "on the WhatsApp connection; otherwise they go by email."),
+				S("winback_months", "Send the come-back message after", "number", 6, min=1, max=36,
+				  unit="months", hint="Counted from the guest's last stay. Not sent to a guest who is booked again."),
+			)),
 			Section("room_at_booking", "Room at booking",
 			        "Whether a new reservation takes a specific room straight away.", (
 				S("assign_room_on_booking", "Allow assigning room while making the reservation", "check", 1,
@@ -203,6 +281,9 @@ MODULES: tuple[Module, ...] = (
 			)),
 			Section("holds", "Holds & selling", "", (
 				S("hold_minutes", "Hold unconfirmed bookings for", "number", 120, P, min=5, max=10080, unit="min"),
+				S("desk_hold_hours", "Hold desk enquiries for", "number", 24, min=1, max=720, unit="hours",
+				  hint="How long an enquiry hold made in the booking dialog keeps its room. The desk can change "
+				       "it for each hold. When it runs out the hold is released and the room goes back on sale."),
 				S("sell_message", "Sell message", "textarea", store=P,
 				  hint="Shown in the booking dialog and used by the AI agent as its upsell prompt."),
 			)),
@@ -242,6 +323,10 @@ MODULES: tuple[Module, ...] = (
 				S("night_audit_grace_minutes", "Wait after that time", "number", 0,
 				  min=0, max=120, unit="min",
 				  hint="Extra delay, for a bar or restaurant still posting after the set time."),
+				S("block_check_in_audit_pending", "Block check-in while the night audit is overdue", "check", 1,
+				  hint="On: once the audit time has passed and the last business day is still open, "
+				       "check-in is refused until End of Day closes it. A supervisor can approve one "
+				       "check-in with their PIN. Walk-ins are never blocked."),
 			)),
 			Section("auditchecks", "Night audit checklist",
 			        "Checks run before the night audit closes the day (Finance → End of Day). "
@@ -281,13 +366,33 @@ MODULES: tuple[Module, ...] = (
 				S("hourly_view_start", "Day starts", "time", "06:00", P),
 				S("hourly_view_end", "Day ends", "time", "23:00", P),
 			)),
+			Section("desk_extras", "Desk extras", "Optional desk features. Each is off until you turn it on.", (
+				S("turnaways_enabled", "Log turnaways", "check", 0,
+				  hint="Record guests you could not take, with a reason. See them in Reports, Turnaways."),
+				S("house_accounts_enabled", "House accounts", "check", 0,
+				  hint="Bills with no stay, for walk-in sales and internal charges. Open them under Billing."),
+				S("express_checkout_enabled", "Express check-out", "check", 0,
+				  hint="Check out a paid-up guest in one step and send the invoice by email or WhatsApp."),
+				S("loyalty_enabled", "Loyalty points", "check", 0,
+				  hint="Guests earn points at check-out and can spend them as a credit on their bill."),
+				S("loyalty_points_per_unit", "Points earned per 1 of currency spent", "number", 1.0,
+				  min=0, max=1000, hint="Counted on the guest's bills before tax."),
+				S("loyalty_point_value", "Value of 1 point", "number", 0.01,
+				  min=0, max=100000, hint="The credit one point gives on the bill, in your currency."),
+			)),
 		),
 	),
 	Module(
 		"housekeeping", "Housekeeping", "Task deadlines, room turnover and laundry pricing.",
 		editors=("Hotel Admin", "Housekeeping Supervisor"), toggle=True,
-		related=(("Laundry orders", "/laundry"), ("Room board", "/housekeeping-board")),
+		related=(("Laundry orders", "/laundry"), ("Room board", "/housekeeping-board"), ("Room Assets", "/room-assets")),
 		sections=(
+			Section("checkout", "Check-out", "What the front desk needs from housekeeping before a guest leaves.", (
+				S("hk_room_check_before_checkout", "Require a room check before check-out", "check", 0,
+				  hint="The front desk asks housekeeping to count the room's items from the check-out screen, "
+				       "and the guest cannot be checked out until the count is saved. Only rooms on the "
+				       "Room Assets sheet are asked for. Automatic check-out waits for the count too."),
+			)),
 			Section("sla", "Task deadlines", "How long a housekeeping task may stay open before it is overdue and escalates.", (
 				S("hk_sla_urgent", "Urgent", "number", 20, min=1, max=1440, unit="min", hint=SLA_HINT),
 				S("hk_sla_high", "High", "number", 45, min=1, max=1440, unit="min"),
@@ -312,6 +417,12 @@ MODULES: tuple[Module, ...] = (
 				S("hk_quality_report", "Inspection pass rate and turn time", "check", 1,
 				  hint="Supervisors can fail an inspection with a reason. The board shows the pass "
 				       "rate and turn time by attendant and room type."),
+			)),
+			Section("bookings", "Bookings", "", (
+				# read by kamra.authz (property_query_conditions, property_has_permission)
+				S("hk_sees_bookings", "Housekeeping can see bookings (for room prep)", "check", 1,
+				  hint="Housekeeping can list and open this property's bookings to get rooms ready. "
+				       "ID scans, signatures, key cards and the self check-in link stay hidden either way."),
 			)),
 			Section("laundry", "Laundry", "", (
 				S("laundry_express_multiplier", "Express price", "number", 1.5, min=1, max=5, unit="x regular",
@@ -355,6 +466,12 @@ MODULES: tuple[Module, ...] = (
 			Section("tables", "Table reservations", "Which bookings show against a table on the POS floor.", (
 				S("pos_reservation_before_min", "Show a reservation from", "number", 60, min=0, max=480, unit="min before"),
 				S("pos_reservation_after_min", "Keep showing it until", "number", 240, min=0, max=720, unit="min after"),
+			)),
+			Section("stock", "Kitchen stock", "How an ingredient's cost follows its deliveries.", (
+				S("stock_cost_method", "Ingredient cost", "select", "Last price paid",
+				  options=("Last price paid", "Average of purchases"),
+				  hint="Last price paid: each priced delivery replaces the cost. Average of purchases: "
+				       "the cost becomes the weighted average of the stock held and what arrived."),
 			)),
 			Section("external_pos", "External POS", "A third-party POS posting room charges through the POS interface.", (
 				S("pos_room_charge_limit", "Largest room charge from an external POS", "number", 0, min=0,
@@ -429,14 +546,77 @@ MODULES: tuple[Module, ...] = (
 				S("gst_rate_high", "Rate above threshold", "number", 18, P, min=0, max=100, unit="%"),
 				S("rates_include_tax", "Displayed rates include tax", "check", 0, P),
 			)),
+			Section("payment_methods", "Payment methods",
+			        "Ways to pay that your country pack does not list.", (
+				S("other_payment_methods", "Other payment methods", "textarea", "",
+				  hint="One per line, for example Alipay via Lakala. The desk can pick them when it "
+				       "records or refunds a payment. They count as Other (not cash) in the till, "
+				       "and the name stays on the payment."),
+				S("card_surcharge_percent", "Overseas card surcharge", "number", 0, min=0, max=10, unit="%",
+				  hint="0 = off. When the desk records a card payment and ticks Card issued overseas, "
+				       "Kamra adds this percent of the amount as a Card Surcharge line on the bill, with "
+				       "the tax set below, and charges the card the amount plus the surcharge and its "
+				       "tax. Voiding the payment removes it; a refund leaves it, as the bank keeps its fee."),
+				S("card_surcharge_tax_rate", "Tax on the card surcharge", "number", 0, min=0, max=100, unit="%",
+				  hint="0 = no tax. Ask your accountant which rate applies."),
+			)),
+			Section("us_tax", "United States taxes",
+			        "Rates vary by state, county and city: type the ones that apply at this address. "
+			        "Each prints as its own line on the invoice. Room tax is the sales tax on rooms "
+			        "plus the three lodging taxes; food and drink take the food and drink sales tax.", (
+				S("us_room_sales_tax", "Sales tax on rooms", "number", 0, min=0, max=100, unit="%",
+				  hint="State plus local sales tax, where your state taxes room rentals. 0 where it does not."),
+				S("us_state_lodging_tax", "State lodging tax", "number", 0, min=0, max=100, unit="%",
+				  hint="State hotel or occupancy tax."),
+				S("us_county_lodging_tax", "County lodging tax", "number", 0, min=0, max=100, unit="%"),
+				S("us_city_lodging_tax", "City lodging tax", "number", 0, min=0, max=100, unit="%",
+				  hint="City hotel, occupancy or tourism tax."),
+				S("us_fnb_sales_tax", "Sales tax on food and drink", "number", 0, min=0, max=100, unit="%",
+				  hint="State plus local sales tax for restaurant meals."),
+				S("us_long_stay_nights", "No room tax on a stay of at least", "number", 30, min=0, unit="nights",
+				  hint="The permanent-resident exemption: 30 in many states, 90 for New York State. "
+				       "0 = off. Applies to stays booked for at least this long."),
+			), countries=("United States",)),
+			Section("rounding", "Bill rounding",
+			        "Every bill is a whole number of the currency's smallest unit (1 for yen and rupiah, "
+			        "0.01 for dollars, 0.001 for dinar), so the guest can pay it in real money.", (
+				S("round_bill_total", "Round the bill total", "check", 1,
+				  hint="On: a Rounding line (nearest, half up) is added to the bill so the total is payable. "
+				       "It sits outside the tax, which never changes, and posts to the Rounding transaction "
+				       "code. Off: the bill keeps every decimal. Closed invoices never change."),
+			)),
 			Section("fees", "Fees & levies", "", (
-				S("room_levy_label", "Room levy name", store=P, hint="Municipality fee, city or tourism tax."),
-				S("room_levy_percent", "Room levy", "number", 0, P, min=0, max=100, unit="%"),
+				S("room_levy_label", "Levy name", store=P, hint="Municipality fee, city or tourism tax."),
+				S("room_levy_basis", "Levy is charged", "select", "Percent of room rate", P,
+				  options=("Percent of room rate", "Per person per night", "Per night"),
+				  hint="City tax in much of Europe is a fixed amount per person and night."),
+				S("room_levy_percent", "Levy", "number", 0, P, min=0, max=100, unit="%",
+				  hint="Used when the levy is a percent."),
+				S("room_levy_amount", "Levy amount", "number", 0, P, min=0,
+				  hint="Used when the levy is per person per night or per night."),
+				S("room_levy_max_nights", "Charge the levy for at most", "number", 0, P, min=0, unit="nights",
+				  hint="0 = every night. E.g. 21 where the city taxes only the first 21 nights."),
+				S("room_levy_children_exempt", "Children pay no levy", "check", 0, P,
+				  hint="Per person levy: count adults only."),
+				S("room_levy_child_exempt_age", "Children up to this age pay no levy", "number", 0, P,
+				  min=0, max=17, unit="years",
+				  hint="0 = off. Per person levy: a child at or under this age (from the ages on the stay's guests) is left out. "
+				       "A different amount for one room type: set Levy amount on the Room Type."),
 				S("room_levy_taxable", "Tax applies to the levy", "check", 1, P),
 				S("rates_include_levy", "Displayed rates include the levy", "check", 0, P,
-				  hint="On: your room prices already contain the levy and Kamra backs it out. "
-				       "Changing this changes what your room prices mean for new quotes; "
+				  hint="On: your prices already contain the levy and Kamra backs it out. "
+				       "Changing this changes what your prices mean for new quotes; "
 				       "bookings already made keep their rates."),
+				S("levy_room_only", "Levy applies to room only", "check", 1, P,
+				  hint="On: the levy is added to room charges only. Off: it is also added to "
+				       "extra guests, meal plans and other charges on the guest's bill, such as "
+				       "mini bar and laundry. Café and banquet bills keep their own service charge. "
+				       "Only for a levy that is a percent."),
+				S("whole_price_follows_dates", "A booking priced as a whole follows new dates", "check", 1, P,
+				  hint="On: when a booking sold at a total (an OTA total, an agent total, an amount "
+				       "typed at the desk) is extended or shortened, Kamra adds or removes nights at "
+				       "that day's rate and asks you to confirm the new total. Off: the booking keeps "
+				       "its total. Bookings already made are not changed."),
 				S("cleaning_fee", "Cleaning fee per stay", "number", 0, P, min=0),
 				S("cleaning_fee_taxable", "Cleaning fee is taxable", "check", 1, P),
 				S("pets_allowed", "Pets allowed", "check", 0, P,
@@ -538,6 +718,12 @@ MODULES: tuple[Module, ...] = (
 				  hint="Each business date, rates missing for these currencies are fetched online. "
 				       "Off: Finance fetches or types them on the Currency Desk."),
 			)),
+			Section("stock_entries", "Kitchen stock entries", "How far back a stock entry can be dated.", (
+				S("stock_backdate_days", "Back-date stock entries up to", "number", 0, min=0, max=3650,
+				  unit="days",
+				  hint="0: no limit. 1: yesterday at the earliest. Covers deliveries, stock takes, "
+				       "wastage and made batches. Cancelling an entry is not affected."),
+			)),
 		),
 	),
 	Module(
@@ -552,6 +738,15 @@ MODULES: tuple[Module, ...] = (
 				S("booking_links", "Booking links with a source tag", "check", 1,
 				  hint="Share links that open a room type, dates or plan. The link's src (or "
 				       "utm_source) tag is kept on the booking."),
+				S("api_key_skips_booking_limit", "No hourly booking limit for API key partners", "check", 0,
+				  hint="The booking page takes at most 10 bookings and 10 rooms an hour from one IP address. "
+				       "On: a partner calling with an API key that has access to this property (a booking "
+				       "site or channel posting from one server) is not counted. Guests on the page still are."),
+			)),
+			Section("location_search", "Search across properties",
+			        "Only when more than one property has a live booking page: guests search all of them by place, dates and guests.", (
+				S("location_search_radius", "Guests can search by distance", "check", 0,
+				  hint="Adds a 5, 10, 25 or 50 km choice to the search on /book. Off: guests search by place name only."),
 			)),
 			Section("payment", "Guest payment", "", (
 				S("booking_payment_mode", "Guests pay", "select", "Pay at hotel", P,
@@ -635,7 +830,15 @@ def fx_currencies_default(property: str) -> str:
 
 # ponytail: one setting whose default depends on the property; a callable
 # field on S when a second one appears
-PROPERTY_DEFAULTS = {"fx_currencies": fx_currencies_default}
+def whatsapp_confirmation_default(property: str) -> int:
+	"""On where the property's WhatsApp line is Meta's, as before guest
+	messages existed; off on a gateway line, which may already send its own."""
+	return int(bool(frappe.db.exists("Channel Provider Connection", {
+		"property": property, "channel": "WhatsApp", "provider": "Meta Business", "active": 1})))
+
+
+PROPERTY_DEFAULTS = {"fx_currencies": fx_currencies_default,
+                     "msg_confirmation_whatsapp": whatsapp_confirmation_default}
 
 
 def _default(property: str | None, spec: S):
@@ -760,7 +963,7 @@ def _spec_json(s: S, property: str | None = None) -> dict:
 
 
 @frappe.whitelist()
-@require_roles("Finance", "Front Desk", "Night Auditor", "F&B Manager", "Kamra Agent")
+@require_perm("Menu Item", "view_menu_lists")
 def menu_masters(property: str) -> dict:
 	"""Allergen tags, prep stations, courses and category suggestions for
 	the Menu form and kitchen display. Edited under Settings → F&B → Menu
@@ -775,14 +978,14 @@ def menu_masters(property: str) -> dict:
 
 
 @frappe.whitelist()
-@require_roles("Front Desk", "Finance", "Revenue Manager", "Housekeeping",
-               "Housekeeping Supervisor", "F&B Manager")
+@require_perm("Property", "view_settings")
 def settings_schema(property: str) -> dict:
 	"""Every settings page this user may see for the property, with current
 	values. Pages they can't change come back read-only (can_edit=False)."""
 	assert_property_access(property)
 	roles = _roles()
 	enabled = _enabled_modules(property)
+	country = frappe.db.get_value("Property", property, "country")
 	modules = []
 	for m in MODULES:
 		editable = can_edit(m, roles)
@@ -795,7 +998,8 @@ def settings_schema(property: str) -> dict:
 			"editors": list(m.editors), "can_edit": editable,
 			"related": [{"label": a, "to": b} for a, b in m.related],
 			"sections": [{"id": sec.id, "title": sec.title, "description": sec.description,
-			              "settings": [_spec_json(s, property) for s in sec.settings]} for sec in m.sections],
+			              "settings": [_spec_json(s, property) for s in sec.settings]}
+			             for sec in m.sections if not sec.countries or country in sec.countries],
 			"values": _values(property, m),
 		})
 	return {
@@ -834,7 +1038,7 @@ def _validate(spec: S, val):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Finance", "Revenue Manager", "Housekeeping Supervisor", "F&B Manager")
+@require_perm("Property", "edit_settings")
 def save_settings(property: str, module: str, changes) -> dict:
 	"""Change some settings on one module page. Validates every key against
 	the registry, refuses keys from another module, and writes one
@@ -858,7 +1062,16 @@ def save_settings(property: str, module: str, changes) -> dict:
 		if not owner or owner[0].id != module:
 			frappe.throw(_("{0} isn't a setting on this page.").format(key))
 		clean[key] = _validate(owner[1], val)
-	if not clean:
+	# The name is the property's ID (the doctype is named from this field), so
+	# Frappe puts a plain edit back on every save. Rename it instead, last.
+	new_name = clean.pop("property_name", None)
+	if new_name is not None:
+		new_name = " ".join(str(new_name).split())
+		if not new_name:
+			frappe.throw(_("Property name can't be empty."))
+		if new_name == property:
+			new_name = None
+	if not clean and not new_name:
 		return {"ok": True, "values": before_all}
 
 	by_store: dict[str, dict] = {}
@@ -879,6 +1092,14 @@ def save_settings(property: str, module: str, changes) -> dict:
 	for key, val in (by_store.get("kv") or {}).items():
 		write_kv(property, key, val)
 	clear_cache(property)
+	if new_name:
+		# ponytail: Frappe's own rename rewrites every link (all 73 are Link
+		# fields). The screen reloads on `renamed_to`.
+		from frappe.model.rename_doc import rename_doc  # frappe.rename_doc has no ignore_permissions
+		rename_doc("Property", property, new_name, ignore_permissions=True, show_alert=False)
+		clear_cache(property)
+		property = new_name
+		clear_cache(property)
 
 	after_all = _values(property, mod)
 	changed = {k: after_all[k] for k in clean if before_all.get(k) != after_all.get(k)}
@@ -891,11 +1112,14 @@ def save_settings(property: str, module: str, changes) -> dict:
 		           after_snapshot=changed)
 	if "country" in changed or "currency" in changed:
 		frappe.clear_cache()
-	return {"ok": True, "values": after_all, "changed": list(changed)}
+	out = {"ok": True, "values": after_all, "changed": list(changed)}
+	if new_name:
+		out["renamed_to"] = new_name
+	return out
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Hotel Admin")
+@require_perm("Property", "configure")
 def set_module_enabled(property: str, module: str, enabled) -> dict:
 	"""Switch one module on or off for the property."""
 	from kamra.api import set_enabled_modules

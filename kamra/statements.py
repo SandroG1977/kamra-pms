@@ -25,7 +25,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt
 
-from kamra.authz import assert_property_access, require_roles
+from kamra.authz import assert_property_access, require_perm, require_roles
 
 # (stage, days past the due date it starts), latest stage first
 STAGES = (("late", 15), ("due", 0), ("pre", -3))
@@ -147,7 +147,7 @@ def _send(st: dict, recipients: list[str], subject: str, lines: list[str],
 
 
 @frappe.whitelist()
-@require_roles("Finance", "Hotel Admin")
+@require_perm("City Ledger Account", "send_statements")
 def company_statement(account: str, format: str = "json", lang: str = "en"):
 	"""One company's statement at its property: open bills with invoice
 	date, due date, days overdue and amounts, unapplied credit, recent
@@ -162,7 +162,7 @@ def company_statement(account: str, format: str = "json", lang: str = "en"):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Finance", "Hotel Admin")
+@require_perm("City Ledger Account", "send_statements")
 def email_company_statement(account: str, recipients: str | None = None,
                             lang: str = "en"):
 	"""Email a company its statement (HTML attachment). Without recipients
@@ -261,12 +261,13 @@ def monthly_bill(account: str, month: str) -> dict:
 	from frappe.utils import get_last_day, getdate
 
 	from kamra.credit import _symbol
+	from kamra.ledger import effective_credit_days
 	if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", str(month or "")):
 		frappe.throw(_("Pick a month as YYYY-MM, like 2026-10."))
 	start = getdate(f"{month}-01")
 	end = get_last_day(start)
 	acc = frappe.db.get_value("City Ledger Account", account,
-	                          ["property", "company", "account_number", "credit_days",
+	                          ["property", "company", "account_number",
 	                           "billing_address"], as_dict=True)
 	if not acc:
 		frappe.throw(_("No such account."))
@@ -314,7 +315,7 @@ def monthly_bill(account: str, month: str) -> dict:
 			"".join(w[0] for w in prop.split())[:3].upper(),
 			acc.account_number or account, start.strftime("%Y%m")),
 		"month": start.strftime("%Y-%m"), "from_date": str(start), "to_date": str(end),
-		"credit_days": acc.credit_days, "currency_symbol": _symbol(prop),
+		"credit_days": effective_credit_days(account, prop), "currency_symbol": _symbol(prop),
 		"opening": opening, "billed": billed, "paid": paid,
 		"closing": opening + billed - paid,
 		"taxable": sum(b["taxable"] or 0 for b in bills),
@@ -366,7 +367,7 @@ def monthly_bill_html(mb: dict, lang: str = "en") -> str:
 
 
 @frappe.whitelist()
-@require_roles("Finance", "Hotel Admin", "Kamra Agent")
+@require_perm("City Ledger Entry", "view_financials")
 def company_monthly_bill(account: str, month: str, format: str = "json", lang: str = "en"):
 	"""A company's month-end bill: every bill of the month with its invoice
 	number, taxable value and tax, the company's payments, and the balance
@@ -380,7 +381,7 @@ def company_monthly_bill(account: str, month: str, format: str = "json", lang: s
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Finance", "Hotel Admin")
+@require_perm("City Ledger Account", "send_statements")
 def email_monthly_bill(account: str, month: str, recipients: str | None = None,
                        lang: str = "en"):
 	"""Email a company its month-end bill (HTML attachment). Without

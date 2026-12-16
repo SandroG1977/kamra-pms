@@ -1,12 +1,19 @@
 import { Fragment, useCallback, useEffect, useState } from "react"
-import { ArrowLeft, ArrowRightLeft, Printer, Trash2, X } from "lucide-react"
+import { ArrowLeft, ArrowRightLeft, Download, Printer, Trash2, X } from "lucide-react"
+import { invoiceFileName, printAs } from "../lib/invoiceFile"
 import { Link, useNavigate, useParams } from "react-router-dom"
 import { call, getCurrentProperty, newIdempotencyKey } from "../lib/api"
 import EditableNationality from "../components/EditableNationality"
 import LinkedRecords from "../components/LinkedRecords"
 import AllowanceRequests from "../components/AllowanceRequests"
 import FolioDiscount from "../components/FolioDiscount"
+import { LoyaltyPoints } from "../components/DeskExtras"
+import FolioAddon from "../components/FolioAddon"
+import FolioTabs from "../components/FolioTabs"
+import { pickedRate } from "../lib/pickedRate"
 import ChangeCompany from "../components/ChangeCompany"
+import { LevyNote, LevySwitch, LevyTotalLines, RoundingLine, type LevyTotals } from "../components/BillLevyTotal"
+import TaxExemptControl from "../components/TaxExemptControl"
 import { loadLocale, sellsAlcohol, taxRates, fmtAmount } from "../lib/money"
 import { serverError } from "../lib/resource"
 import { useCashierAuth } from "../lib/cashierAuth"
@@ -21,12 +28,24 @@ import {
   CardHeader,
   CardTitle,
 } from "../components/ui/card"
+import { CardNetworkPicker } from "../components/CardNetworkPicker"
+import { CardSurcharge } from "../components/CardSurcharge"
+import { refundApproval } from "../lib/refunds"
+import { cardArgs, cardProblem, isCard } from "../lib/cardNetwork"
 
 
 const inr = (n: unknown) =>
   fmtAmount(n ?? 0)
 
 interface InvoiceData {
+  /** the levy's name where it can be chosen per charge, else null */
+  levy?: string | null
+  /** the levy added up, on a bill that carries one */
+  levy_total?: LevyTotals | null
+  /** this person reads bills with that one total */
+  levy_combined?: boolean
+  /** the property quotes its rates with tax in them */
+  rates_include_tax?: boolean
   folio: {
     name: string
     property?: string
@@ -34,10 +53,13 @@ interface InvoiceData {
     folio_type?: string
     invoice_number: string | null
     guest_name: string
+    guest?: string | null
     charges: {
       name: string
       posting_date: string
       charge_type: string
+      /** shared by an extra's charge and its levy line */
+      levy_link?: string | null
       description: string
       allowance_serial?: string | null
       /** on a void's reversal line: the line it reverses (both stay on the bill) */
@@ -50,20 +72,28 @@ interface InvoiceData {
       total: number
     }[]
     payments: {
+      name: string
+      refund_of?: string | null
       payment_kind?: string | null
       posting_date: string
       mode: string
       amount: number
       reference: string | null
+      card_network?: string | null
+      card_last4?: string | null
       currency?: string | null
       fx_amount?: number | null
       exchange_rate?: number | null
     }[]
     charges_total: number
     tax_total: number
+    rounding_adjustment?: number
     grand_total: number
     payments_total: number
     balance: number
+    /** an exempt bill charges no tax; the reason prints on the invoice */
+    tax_exempt?: 0 | 1
+    tax_exempt_reason?: string | null
   }
   property: {
     name: string
@@ -174,7 +204,7 @@ interface InvoiceData {
 
 const CHARGE_TYPES = [
   "Food & Beverage", "Minibar", "Laundry", "Spa", "Taxi",
-  "Early Check-in", "Late Checkout", "Pet Charge", "Discount", "Misc",
+  "Early Check-in", "Late Checkout", "Pet Charge", "Stolen / Damaged Items", "Misc",
 ]
 
 const inputCls =
@@ -225,7 +255,7 @@ function Fact({ label, children }: { label: string; children: React.ReactNode })
   useUILanguage()
   return (
     <div className="flex gap-2">
-      <dt className="w-24 shrink-0 text-zinc-500">{translate(label)}</dt>
+      <dt className="w-32 shrink-0 break-words text-zinc-500">{translate(label)}</dt>
       <dd className="min-w-0">{children}</dd>
     </div>
   )
@@ -268,7 +298,7 @@ function VerifyTaxId({ taxId, name }: { taxId: string; name: string }) {
 }
 
 export default function FolioView() {
-  const { t } = useT()
+  const { t, tn } = useT()
   const { name } = useParams()
   const navigate = useNavigate()
   const [data, setData] = useState<InvoiceData | null>(null)
@@ -278,7 +308,9 @@ export default function FolioView() {
 
   const [charge, setCharge] = useState({
     charge_type: "Food & Beverage", description: "", amount: "", gst_rate: "5",
-    is_alcohol: false,
+    is_alcohol: false, levy: true,
+    // null: as the property quotes its rates (data.rates_include_tax)
+    tax_inclusive: null as boolean | null,
   })
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [voidFor, setVoidFor] = useState<string | null>(null)
@@ -286,13 +318,16 @@ export default function FolioView() {
   const [partVal, setPartVal] = useState("")
   // ways to pay follow the country pack; Payment Link is the gateway, anywhere
   const loc = useLocale()
-  const PAY_MODES = [...loc.payment_modes, "Payment Link"]
+  const PAY_MODES = [...loc.payment_modes, ...(loc.other_payment_methods ?? []), "Payment Link"]
   const [payment, setPayment] = useState({
     mode: locale().payment_modes[0] ?? "Cash",
     amount: "",
     reference: "",
+    network: "",
+    last4: "",
     kind: "Payment",
     currency: "",
+    overseas: false,
   })
   // one key per Record press; reused on retry (#550)
   const [paymentKey, setPaymentKey] = useState(newIdempotencyKey)
@@ -313,6 +348,14 @@ export default function FolioView() {
   const fxRate = fxRates.find((r) => r.currency === payment.currency)?.buy_rate
   const payModes = fxRate ? PAY_MODES.filter((m) => m === "Cash" || m === "Bank Transfer") : PAY_MODES
   const [refund, setRefund] = useState<{ amount: string; mode: string; reason: string } | null>(null)
+  // the payment link's amount while it is being typed (null = box closed)
+  const [linkAmount, setLinkAmount] = useState<string | null>(null)
+  // voiding one payment posted in error: the row, why, and who approves
+  const [voiding, setVoiding] = useState<{ row: string; reason: string; supervisor: string; pin: string } | null>(null)
+  const [voidWho, setVoidWho] = useState<{
+    can_approve: boolean; pin_required: boolean; has_pin: boolean
+    approvers: { user: string; full_name: string }[]
+  } | null>(null)
   const [showCancel, setShowCancel] = useState(false)
   const [cancelReason, setCancelReason] = useState("")
   const [allowance, setAllowance] = useState({ amount: "", reason: "", gst_rate: "0", reason_code: "" })
@@ -389,6 +432,8 @@ export default function FolioView() {
     !charge.is_alcohol && loc.fnb_tax_rate != null && fnbWords.some((w) => chargeText.includes(w))
       ? Number(loc.fnb_tax_rate)
       : null
+  // the rate the list shows ("" until picked) is the rate that is sent
+  const shownRate = pickedRate(charge.gst_rate, rates)
 
   /** Params helper kept for call sites; unlock happens in act(). */
   const withPin = (params: Record<string, unknown>) => params
@@ -405,6 +450,20 @@ export default function FolioView() {
     } finally {
       setBusy(false)
     }
+  }
+
+  // one levy total, or a line under each night and charge: each person's own choice
+  function setLevyCombined(on: boolean) {
+    // ticked lines and a half-typed void belong to the view being left
+    setSelected(new Set())
+    setVoidFor(null)
+    setPartVal("")
+    setError(null)
+    setData((d) => d && { ...d, levy_combined: on })
+    call("kamra.bill_levy.set_combined", { combined: on ? 1 : 0 }).catch((e) => {
+      setData((d) => d && { ...d, levy_combined: !on })
+      setError(serverError(e))
+    })
   }
 
   function removeFolio(target: SiblingFolio) {
@@ -424,14 +483,32 @@ export default function FolioView() {
 
   const { folio, property, stay, gst_summary } = data
   const doc = data.document
+  // a saved PDF is named after who the bill is made out to and its date
+  const fileName = invoiceFileName(data.bill_to?.name ?? data.guest?.name ?? folio.guest_name, doc?.date)
+  const printCopy = () => {
+    void call("kamra.ledger.record_folio_reprint", {
+      folio: folio.name,
+      document: folio.invoice_number ? "Guest Folio" : "Proforma",
+    }).finally(() => printAs(fileName))
+  }
   // the server sends charges enriched with their service code; fall back
   // to the raw folio rows so a cached older payload still renders
   const lines = data.lines ?? folio.charges.map((c) => ({ ...c, row: c.name, qty: 1, rate: c.amount, service_code: null }))
+  // the tax code column prints only where there is a code to print (SAC / HSN)
+  const coded = lines.some((l) => l.service_code)
   const taxRows = data.tax_summary ?? []
   // a bill with no tax on any line prints no tax columns or totals
   const taxed = Number(folio.tax_total) !== 0 ||
     folio.charges.some((c) => Number(c.gst_rate) !== 0 || Number(c.gst_amount) !== 0)
   const open = folio.status === "Open"
+  // one levy total: its lines leave the list, and so do the tax and total
+  // columns, which would no longer add up without them
+  const levyTotals = data.levy_combined ? data.levy_total ?? null : null
+  const combined = !!levyTotals
+  const folded = new Set(levyTotals?.rows ?? [])
+  // each line keeps its rate only where the lines don't share one
+  const rateColumn = taxed && (!combined ||
+    new Set(folio.charges.filter((c) => !folded.has(c.name)).map((c) => c.gst_rate)).size > 1)
 
   return (
     <div>
@@ -494,19 +571,32 @@ export default function FolioView() {
               })}
             </div>
           )}
-          {open && folio.balance > 0 && loc.integrations.payment_gateways.length > 0 && (
+          {open && folio.balance > 0 && loc.integrations.payment_gateways.length > 0 && (linkAmount !== null ? (
+            <div className="flex items-center gap-1">
+              {/* any part of the balance, e.g. a deposit; the server checks it too */}
+              <input className={`${inputCls} w-28`} type="number" min={0} max={folio.balance} step="any"
+                aria-label={t("Amount")} value={linkAmount} onChange={(e) => setLinkAmount(e.target.value)} />
+              <Button variant="outline"
+                disabled={busy || !(Number(linkAmount) > 0) || Number(linkAmount) > folio.balance + 0.005}
+                onClick={() =>
+                  act(async () => {
+                    const r = await call<{ url: string }>(
+                      "kamra.api.folio_payment_link",
+                      { folio: folio.name, amount: Number(linkAmount) },
+                    )
+                    navigator.clipboard.writeText(r.url)
+                    setLinkAmount(null)
+                  })
+                }>
+                {t("Copy link")}
+              </Button>
+              <Button variant="ghost" aria-label={t("Cancel")} onClick={() => setLinkAmount(null)}>✕</Button>
+            </div>
+          ) : (
             <Button
               variant="outline"
               disabled={busy}
-              onClick={() =>
-                act(async () => {
-                  const r = await call<{ url: string }>(
-                    "kamra.api.folio_payment_link",
-                    { folio: folio.name },
-                  )
-                  navigator.clipboard.writeText(r.url)
-                })
-              }
+              onClick={() => setLinkAmount(String(folio.balance))}
               title={translate("Creates a payment link for the balance and copies it - send to the {v0}", { v0: String(data.stay.contact_preference === "Booker" &&
                 data.stay.booked_by_name
                   ? `booker, ${data.stay.booked_by_name}${data.stay.booked_by_phone ? ` (${data.stay.booked_by_phone})` : ""}`
@@ -517,7 +607,7 @@ export default function FolioView() {
             >
               {t("Payment link")}
             </Button>
-          )}
+          ))}
           {open && (
             <Button
               variant="outline"
@@ -578,7 +668,7 @@ export default function FolioView() {
           <Button variant="outline" disabled={busy} onClick={() =>
               act(async () => {
                 await call("kamra.ledger.generate_proforma", { folio: folio.name })
-                window.print()
+                printAs(fileName)
               })
             }>
             {t("Proforma")}
@@ -604,15 +694,20 @@ export default function FolioView() {
               {t("Credit note")}
             </Button>
           ) : null}
-          <Button variant="outline" onClick={() => {
-            void call("kamra.ledger.record_folio_reprint", {
-              folio: folio.name,
-              document: folio.invoice_number ? "Guest Folio" : "Proforma",
-            }).finally(() => window.print())
-          }}>
+          <Button variant="outline" onClick={printCopy}>
             <Printer className="size-4" aria-hidden />
             {folio.invoice_number ? t("Print invoice") : t("Print folio")}
           </Button>
+          {folio.invoice_number && (
+            <Button
+              variant="outline"
+              title={`${t("Choose Save as PDF in the print dialog")} · ${fileName}.pdf`}
+              onClick={printCopy}
+            >
+              <Download className="size-4" aria-hidden />
+              {t("Download PDF")}
+            </Button>
+          )}
           {open &&
             folio.balance === 0 &&
             folio.charges.length > 0 && (
@@ -687,9 +782,19 @@ export default function FolioView() {
         </div>
       )}
 
-      {stay.reservation && (
-        <div className="mb-4 print:hidden">
-          <LinkedRecords doctype="Reservation" name={stay.reservation} />
+      {(stay.reservation || data.levy_total) && (
+        <div className="mb-4 flex flex-wrap items-center gap-3 print:hidden">
+          {stay.reservation && <LinkedRecords doctype="Reservation" name={stay.reservation} />}
+          <div className="ms-auto flex flex-wrap items-center justify-end gap-3">
+            {data.levy_total && (
+              <LevySwitch levy={data.levy_total} on={combined}
+                onToggle={() => setLevyCombined(!combined)} />
+            )}
+            {open && stay.reservation && folio.folio_type !== "Group" && (
+              <TaxExemptControl compact doctype="Reservation" name={stay.reservation}
+                exempt={Boolean(folio.tax_exempt)} reason={folio.tax_exempt_reason} onDone={load} />
+            )}
+          </div>
         </div>
       )}
 
@@ -729,7 +834,9 @@ export default function FolioView() {
         const bills = siblings.filter((s) => s.bill_to_name && s.status === "Open" && s.name !== folio.name)
         const rows = selected.size
           ? folio.charges.filter((c) => selected.has(c.name))
-          : folio.charges.filter((c) => ["Room", "Meal Plan", "Room Levy"].includes(c.charge_type) && c.amount > 0)
+          : folio.charges.filter((c) => ["Room", "Meal Plan", "Room Levy"].includes(c.charge_type) && c.amount > 0
+              // an extra's levy is shared with its charge, not on its own
+              && !(c.charge_type === "Room Levy" && c.levy_link))
         const even = (100 / (bills.length + 1)).toFixed(2)
         const pct = (f: string) => shares[f] ?? even
         const total = bills.reduce((n, b) => n + Number(pct(b.name) || 0), 0)
@@ -780,9 +887,11 @@ export default function FolioView() {
         )
       })()}
 
-      {/* printable document */}
-      <Card className="print:border-0 print:shadow-none">
-        <CardContent className="py-6">
+      {/* printable document. Paper is much narrower than a desktop screen, so
+          it prints at three quarters size to keep the layout the screen shows,
+          with the screen's shading. The page has its own margins. */}
+      <Card className="print:border-0 print:shadow-none print:[zoom:0.75] print:[-webkit-print-color-adjust:exact] print:[print-color-adjust:exact]">
+        <CardContent className="py-6 print:p-0">
           <div className="mb-4 flex items-center justify-center gap-3">
             <span
               className={
@@ -803,8 +912,8 @@ export default function FolioView() {
               )}
             </span>
           </div>
-          <div className="mb-6 flex flex-wrap items-start justify-between gap-4 border-b border-zinc-200 pb-5">
-            <div className="flex items-start gap-3">
+          <div className="mb-6 flex flex-wrap items-start justify-between gap-4 border-b border-zinc-200 pb-5 print:flex-nowrap">
+            <div className="flex items-start gap-3 print:min-w-0">
               {property.logo_url && (
                 <img
                   src={property.logo_url}
@@ -836,7 +945,7 @@ export default function FolioView() {
                 </p>
               </div>
             </div>
-            <div className="text-right">
+            <div className="text-right print:shrink-0">
               <p className="font-mono text-lg font-semibold">
                 {doc?.number ?? folio.invoice_number ?? folio.name}
               </p>
@@ -877,7 +986,7 @@ export default function FolioView() {
               <span className="font-medium">
                 {data.guest?.name ?? folio.guest_name}
               </span>
-              {stay.company && (
+              {stay.company && data.bill_to && (
                 <span className="text-zinc-500"> · {stay.company}</span>
               )}
             </Fact>
@@ -892,10 +1001,7 @@ export default function FolioView() {
               )}
             </Fact>
             <Fact label={t("Stay")}>
-              {stay.check_in} → {stay.check_out} · {t("{n} night{s}", {
-                n: stay.nights,
-                s: stay.nights === 1 ? "" : "s",
-              })}
+              {stay.check_in} → {stay.check_out} · {tn(stay.nights, "{n} night", "{n} nights")}
             </Fact>
             <Fact label={t("Pax / plan")}>
               {stay.pax || stay.adults || "-"}
@@ -944,13 +1050,23 @@ export default function FolioView() {
             )
             // moving is always possible on an open folio - the Move panel
             // can mint a fresh Extra/Company folio as the destination
-            const editable = open // charges can be voided on any open folio
+            // charges can be voided on any open folio; with the levy added up its
+            // lines are out of sight, so nothing is ticked, voided or moved
+            const editable = open && !combined
             return (
               <>
-                {open && selected.size > 0 && (() => {
+                {editable && selected.size > 0 && (() => {
                   const sel = folio.charges.filter((c) => selected.has(c.name))
                   const selTotal = sel.reduce((s, c) => s + (c.total || 0), 0)
                   const one = sel.length === 1 ? sel[0] : null
+                  // an extra and its levy move and split together, so what
+                  // goes includes the lines that share a ticked line's key
+                  const links = new Set(sel.map((c) => c.levy_link).filter(Boolean))
+                  const goingTotal = folio.charges
+                    .filter((c) => selected.has(c.name) || (
+                      !!c.levy_link && links.has(c.levy_link) && c.amount > 0 && !c.reversal_of
+                      && !folio.charges.some((r) => r.reversal_of === c.name)))
+                    .reduce((s, c) => s + (c.total || 0), 0)
                   const v = partVal.trim()
                   const isPct = v.endsWith("%")
                   const num = Number(v.replace("%", ""))
@@ -959,10 +1075,11 @@ export default function FolioView() {
                     (isPct ? num < 100 : num < (one.amount || 0))
                   const partBad = !!one && !!v && !partOk
                   const movedTotal = !one || !partOk
-                    ? selTotal
-                    : isPct
+                    ? goingTotal
+                    : (isPct
                       ? ((one.total || 0) * num) / 100
-                      : num * (1 + (one.gst_rate || 0) / 100)
+                      : num * (1 + (one.gst_rate || 0) / 100))
+                      + (goingTotal - (one.total || 0)) * (isPct ? num / 100 : num / one.amount)
                   const moveTo = (to: string) =>
                     act(async () => {
                       if (one && partOk) {
@@ -1011,9 +1128,7 @@ export default function FolioView() {
                     <div className="mb-3 rounded-xl border border-brand-200 bg-brand-50/40 p-3 text-sm print:hidden">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-medium">
-                          {t("{n} line{s} · {cur}{amount} selected", {
-                            n: sel.length,
-                            s: sel.length > 1 ? "s" : "",
+                          {tn(sel.length, "{n} line · {cur}{amount} selected", "{n} lines · {cur}{amount} selected", {
                             cur: cur(),
                             amount: inr(selTotal),
                           })}
@@ -1097,19 +1212,21 @@ export default function FolioView() {
                 })()}
                 <table className="mb-5 w-full text-sm">
                   <thead>
-                    <tr className="border-b border-zinc-200 text-left text-xs font-medium uppercase tracking-wider text-zinc-500">
-                      {open && (
+                    <tr className="border-b border-zinc-200 text-left text-xs font-medium uppercase tracking-wider text-zinc-500 print:whitespace-nowrap">
+                      {editable && (
                         <th className="w-6 py-2 pr-2 print:hidden" aria-label={t("Select")} />
                       )}
                       <th className="py-2 pr-3">{t("Date")}</th>
                       <th className="py-2 pr-3">{t("Item")}</th>
-                      <th className="hidden py-2 pr-3 print:table-cell">
-                        {doc?.service_code_label ?? t("SAC")}
-                      </th>
+                      {coded && (
+                        <th className="hidden py-2 pr-3 print:table-cell">
+                          {doc?.service_code_label ?? t("SAC")}
+                        </th>
+                      )}
                       <th className="py-2 pr-3 text-right">{t("Amount {cur}", { cur: cur() })}</th>
-                      {taxed && <th className="py-2 pr-3 text-right">{taxLabel()} %</th>}
-                      {taxed && <th className="py-2 pr-3 text-right">{taxLabel()} {cur()}</th>}
-                      <th className="py-2 text-right">{t("Total {cur}", { cur: cur() })}</th>
+                      {rateColumn && <th className="py-2 pr-3 text-right">{taxLabel()} %</th>}
+                      {taxed && !combined && <th className="py-2 pr-3 text-right">{taxLabel()} {cur()}</th>}
+                      {!combined && <th className="py-2 text-right">{t("Total {cur}", { cur: cur() })}</th>}
                       {editable && (
                         <th className="py-2 pl-3 print:hidden" aria-label={t("Actions")} />
                       )}
@@ -1117,12 +1234,13 @@ export default function FolioView() {
                   </thead>
                   <tbody className="divide-y divide-zinc-100">
                     {folio.charges.map((c, i) => {
+                      if (folded.has(c.name)) return null
                       // a voided line and its reversal stay on the bill; neither is voided or moved again
                       const voided = !!c.reversal_of || folio.charges.some((r) => r.reversal_of === c.name)
                       return (
                       <Fragment key={c.name ?? i}>
                         <tr className={voided ? "text-zinc-400" : undefined}>
-                          {open && (
+                          {editable && (
                             <td className="py-2 pr-2 print:hidden">
                               {!voided && <input
                                 type="checkbox"
@@ -1140,7 +1258,7 @@ export default function FolioView() {
                               />}
                             </td>
                           )}
-                          <td className="py-2 pr-3 text-zinc-500">{c.posting_date}</td>
+                          <td className="py-2 pr-3 text-zinc-500 print:whitespace-nowrap">{c.posting_date}</td>
                           <td className="py-2 pr-3">
                             {/* on the guest's bill an allowance reads as a discount */}
                             <span className="font-medium">{translate(c.charge_type === "Allowance" ? "Discount" : c.charge_type)}</span>
@@ -1158,13 +1276,15 @@ export default function FolioView() {
                               </Link>
                             )}
                           </td>
-                          <td className="hidden py-2 pr-3 font-mono text-xs text-zinc-400 print:table-cell">
-                            {lines.find((l) => l.row === c.name)?.service_code ?? ""}
-                          </td>
+                          {coded && (
+                            <td className="hidden py-2 pr-3 font-mono text-xs text-zinc-400 print:table-cell">
+                              {lines.find((l) => l.row === c.name)?.service_code ?? ""}
+                            </td>
+                          )}
                           <td className="py-2 pr-3 text-right">{inr(c.amount)}</td>
-                          {taxed && <td className="py-2 pr-3 text-right">{c.gst_rate}%</td>}
-                          {taxed && <td className="py-2 pr-3 text-right">{inr(c.gst_amount)}</td>}
-                          <td className="py-2 text-right font-medium">{inr(c.total)}</td>
+                          {rateColumn && <td className="py-2 pr-3 text-right">{c.gst_rate}%</td>}
+                          {taxed && !combined && <td className="py-2 pr-3 text-right">{inr(c.gst_amount)}</td>}
+                          {!combined && <td className="py-2 text-right font-medium">{inr(c.total)}</td>}
                           {editable && (
                             <td className="relative whitespace-nowrap py-2 pl-3 text-right print:hidden">
                               {c.charge_type !== "Allowance" && !voided &&
@@ -1242,7 +1362,7 @@ export default function FolioView() {
           })()}
 
           {/* What the guest actually bought, before they read forty lines. */}
-          {(data.summary_by_head?.length ?? 0) > 1 && (
+          {(data.summary_by_head?.length ?? 0) > 1 && !combined && (
             <div className="mb-6 break-inside-avoid rounded-xl bg-zinc-50 px-4 py-3">
               <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
                 {t("Summary")}
@@ -1254,7 +1374,7 @@ export default function FolioView() {
                       <td className="py-1">
                         {translate(h.head)}
                         <span className="ml-1.5 text-xs text-zinc-400">
-                          {t("{n} line{s}", { n: h.lines, s: h.lines === 1 ? "" : "s" })}
+                          {tn(h.lines, "{n} line", "{n} lines")}
                         </span>
                       </td>
                       <td className="py-1 text-right text-zinc-500">
@@ -1276,7 +1396,7 @@ export default function FolioView() {
           )}
 
           <div className="mb-6 grid gap-6 sm:grid-cols-2">
-            {taxed ? <div>
+            <div>{taxed && <div>
               <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
                 {t("{tax} summary", { tax: taxLabel() })}
               </h3>
@@ -1303,14 +1423,26 @@ export default function FolioView() {
                   ))}
                 </tbody>
               </table>
-            </div> : <div />}
+            </div>}{levyTotals && <LevyNote levy={levyTotals} />}</div>
             <div className="space-y-1.5 text-sm sm:text-right">
-              <p className="text-zinc-500">
-                {t("Charges")}: <span className="text-zinc-900">{cur()}{inr(folio.charges_total)}</span>
-              </p>
-              {taxed && (
+              {!combined && (
+                <p className="text-zinc-500">
+                  {t("Charges")}: <span className="text-zinc-900">{cur()}{inr(folio.charges_total)}</span>
+                </p>
+              )}
+              {levyTotals && (
+                <LevyTotalLines levy={levyTotals} charges={folio.charges}
+                  taxTotal={folio.tax_total} />
+              )}
+              {taxed && !combined && (
                 <p className="text-zinc-500">
                   {taxLabel()}: <span className="text-zinc-900">{cur()}{inr(folio.tax_total)}</span>
+                </p>
+              )}
+              <RoundingLine rounding={Number(folio.rounding_adjustment ?? 0)} />
+              {Boolean(folio.tax_exempt) && (
+                <p className="font-medium text-zinc-700">
+                  {t("Tax exempt: {reason}", { reason: folio.tax_exempt_reason ?? "" })}
                 </p>
               )}
               <p className="text-lg font-semibold">
@@ -1394,10 +1526,74 @@ export default function FolioView() {
                         <span className="text-zinc-400"> · {p.currency} {inr(p.fx_amount)} @ {p.exchange_rate}</span>
                       )}
                     </span>
-                    <span className={Number(p.amount) < 0 ? "font-medium text-rose-600" : ""}>{cur()}{inr(p.amount)}</span>
+                    <span className="flex items-center gap-2">
+                      {folio.payments.some((x) => x.refund_of === p.name && x.reference?.startsWith("VOID:")) ? (
+                        <span className="text-xs text-zinc-400">{t("Voided")}</span>
+                      ) : open && Number(p.amount) > 0 && (p.payment_kind ?? "Payment") !== "Refund"
+                        && p.payment_kind !== "Security Deposit" && p.mode !== "Payment Link" && p.mode !== "Company Credit"
+                        && !folio.payments.some((x) => x.refund_of === p.name) && (
+                        /* posted in error today: the server also checks the day and the approval */
+                        <button className="text-xs text-rose-600 hover:underline print:hidden" disabled={busy}
+                          onClick={() => {
+                            setVoiding({ row: p.name, reason: "", supervisor: "", pin: "" })
+                            call<NonNullable<typeof voidWho>>("kamra.api.payment_void_approvers", { folio: folio.name })
+                              .then((w) => {
+                                setVoidWho(w)
+                                if (w.approvers.length === 1) setVoiding((v) => v && { ...v, supervisor: w.approvers[0].user })
+                              })
+                              .catch((e) => setError(serverError(e)))
+                          }}>
+                          {t("Void")}
+                        </button>
+                      )}
+                      <span className={Number(p.amount) < 0 ? "font-medium text-rose-600" : ""}>{cur()}{inr(p.amount)}</span>
+                    </span>
                   </li>
                 ))}
               </ul>
+              {voiding && voidWho && (() => {
+                const approval = refundApproval(voidWho, voiding.supervisor, voiding.pin)
+                return (
+                  <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50 p-2 print:hidden">
+                    <p className="mb-2 text-xs text-zinc-600">
+                      {t("Only a payment posted in error today can be voided. After night audit, refund it instead.")}
+                    </p>
+                    <div className="flex flex-wrap items-end gap-2">
+                      <input className={`${inputCls} min-w-40 flex-1`} placeholder={t("Why it was posted in error (required)")}
+                        value={voiding.reason} onChange={(e) => setVoiding({ ...voiding, reason: e.target.value })} />
+                      {approval.ask === "supervisor" && (
+                        <select className={inputCls} aria-label={t("Supervisor…")} value={voiding.supervisor}
+                          onChange={(e) => setVoiding({ ...voiding, supervisor: e.target.value })}>
+                          <option value="">{t("Supervisor…")}</option>
+                          {voidWho.approvers.map((a) => <option key={a.user} value={a.user}>{a.full_name}</option>)}
+                        </select>
+                      )}
+                      {(approval.ask === "supervisor" || approval.ask === "own-pin") && (
+                        <input className={`${inputCls} w-24`} type="password" inputMode="numeric" autoComplete="off"
+                          placeholder={approval.ask === "supervisor" ? t("Supervisor's PIN") : t("Your PIN")}
+                          aria-label={approval.ask === "supervisor" ? t("Supervisor's PIN") : t("Your PIN")}
+                          value={voiding.pin}
+                          onChange={(e) => setVoiding({ ...voiding, pin: e.target.value.replace(/\D/g, "").slice(0, 8) })} />
+                      )}
+                      <Button variant="outline" className="text-rose-600"
+                        disabled={busy || !voiding.reason.trim() || (approval.ask === "supervisor" && !approval.ready)}
+                        onClick={() => act(async () => {
+                          await call("kamra.api.void_folio_payment", {
+                            folio: folio.name, payment_row: voiding.row, reason: voiding.reason.trim(),
+                            ...approval.args,
+                          })
+                          setVoiding(null)
+                        })}>
+                        {t("Void payment")}
+                      </Button>
+                      <Button variant="ghost" aria-label={t("Cancel")} onClick={() => setVoiding(null)}>✕</Button>
+                    </div>
+                    {approval.ask !== "supervisor" && (
+                      <p className="mt-2 text-xs text-zinc-600">{t("You approve this as a supervisor.")}</p>
+                    )}
+                  </div>
+                )
+              })()}
               {refund ? (
                 <div className="mt-2 flex flex-wrap items-end gap-2 rounded-lg border border-rose-200 bg-rose-50 p-2">
                   <input className={`${inputCls} w-24`} type="number" placeholder={translate(cur())}
@@ -1508,11 +1704,14 @@ export default function FolioView() {
                 <select
                   className={inputCls}
                   aria-label={t("{tax} rate", { tax: taxLabel() })}
-                  value={charge.gst_rate}
+                  value={shownRate}
                   onChange={(e) =>
                     setCharge({ ...charge, gst_rate: e.target.value })
                   }
                 >
+                  {shownRate === "" && (
+                    <option value="" disabled>{t("Pick {tax} rate", { tax: taxLabel() })}</option>
+                  )}
                   {rates.map((n) => String(n)).map((r) => (
                     <option key={r} value={r}>
                       {t("{tax} {rate}%", { tax: taxLabel(), rate: r })}
@@ -1532,18 +1731,45 @@ export default function FolioView() {
                 />
                 {t("Alcohol")}
               </label>)}
+              {!noTax && (
+              <label className="flex items-center gap-1.5 text-sm text-zinc-600">
+                <input
+                  type="checkbox"
+                  className="size-4 accent-brand-600"
+                  checked={charge.tax_inclusive ?? !!data.rates_include_tax}
+                  onChange={(e) =>
+                    setCharge({ ...charge, tax_inclusive: e.target.checked })
+                  }
+                />
+                {t("{tax} inclusive", { tax: taxLabel() })}
+              </label>)}
+              {data.levy && charge.charge_type !== "Stolen / Damaged Items" && (
+              <label className="flex items-center gap-1.5 text-sm text-zinc-600">
+                <input
+                  type="checkbox"
+                  className="size-4 accent-brand-600"
+                  checked={charge.levy}
+                  onChange={(e) =>
+                    setCharge({ ...charge, levy: e.target.checked })
+                  }
+                />
+                {t("Add {levy}", { levy: data.levy })}
+              </label>)}
               <Button
-                disabled={busy || !charge.amount}
+                disabled={busy || !charge.amount || (fixedRate === null && shownRate === "")}
                 onClick={() =>
                   act(() =>
                     call("kamra.api.add_folio_charge", {
                       folio: folio.name,
                       ...charge,
                       amount: Number(charge.amount),
+                      // a food rate that is not in the list is the server's to set
                       gst_rate: fixedRate !== null && rates.includes(fixedRate)
                         ? fixedRate
-                        : Number(charge.gst_rate),
+                        : Number(shownRate || (rates[0] ?? 0)),
                       is_alcohol: charge.is_alcohol ? 1 : 0,
+                      levy: charge.levy ? 1 : 0,
+                      tax_inclusive: !noTax && (charge.tax_inclusive ?? !!data.rates_include_tax) ? 1 : 0,
                     }),
                   )
                 }
@@ -1551,6 +1777,13 @@ export default function FolioView() {
                 {t("Post")}
               </Button>
               <FolioDiscount folio={folio.name} adjustCodes={adjustCodes} act={act}
+                onPosted={(pending) => {
+                  setAllowanceNote(pending
+                    ? t("Sent to a manager. It goes on the bill once approved.")
+                    : null)
+                  setAllowanceKey((k) => k + 1)
+                }} />
+              <FolioAddon folio={folio.name} act={act}
                 onPosted={(pending) => {
                   setAllowanceNote(pending
                     ? t("Sent to a manager. It goes on the bill once approved.")
@@ -1662,6 +1895,8 @@ export default function FolioView() {
                     refreshKey={allowanceKey} onChanged={load} />
                 </div>
               </div>
+              <LoyaltyPoints property={folio.property ?? getCurrentProperty()} guest={folio.guest}
+                folio={folio.name} folioOpen={folio.status === "Open"} onChanged={load} />
               {toCorrect.length > 0 && folio.status !== "Closed" && (
                 <div className="mt-1 w-full border-t border-zinc-100 pt-3">
                   <div className="mb-1 text-xs font-medium uppercase tracking-wider text-zinc-400">
@@ -1741,6 +1976,17 @@ export default function FolioView() {
                   <option key={m} value={m}>{t(m)}</option>
                 ))}
               </select>
+              {isCard(payment.mode) && (
+                <div className="basis-full">
+                  <CardNetworkPicker network={payment.network} last4={payment.last4} onChange={(patch) => setPayment({ ...payment, ...patch })} />
+                  {payment.kind === "Payment" && !payment.currency && (
+                    <div className="mt-2">
+                      <CardSurcharge folio={folio.name} amount={Number(payment.amount) || 0}
+                        checked={payment.overseas} onChange={(overseas) => setPayment({ ...payment, overseas })} />
+                    </div>
+                  )}
+                </div>
+              )}
               {fxRates.length > 0 && (
                 <select
                   className={inputCls}
@@ -1783,7 +2029,7 @@ export default function FolioView() {
                 </span>
               )}
               <Button
-                disabled={busy || !payment.amount}
+                disabled={busy || !payment.amount || !!cardProblem(payment.mode, payment.network, payment.last4)}
                 onClick={() =>
                   act(async () => {
                     await call("kamra.api.add_folio_payment", withPin({
@@ -1793,8 +2039,13 @@ export default function FolioView() {
                       amount: Number(payment.amount),
                       reference: payment.reference || undefined,
                       currency: payment.currency || undefined,
+                      ...cardArgs(payment.mode, payment.network, payment.last4),
+                      overseas_card: isCard(payment.mode) && payment.overseas
+                        && payment.kind === "Payment" && !payment.currency ? 1 : undefined,
                       idempotency_key: paymentKey,
                     }))
+                    // the card details belong to that payment: the next one starts blank
+                    setPayment((p) => ({ ...p, network: "", last4: "", overseas: false }))
                     setPaymentKey(newIdempotencyKey())
                   })
                 }
@@ -1805,6 +2056,11 @@ export default function FolioView() {
           </Card>
         </div>
       )}
+      <div className="mt-4">
+        {/* the roles that may write a folio; the server checks them again */}
+        <FolioTabs folio={folio.name} canEdit={roles.some((r) =>
+          ["Front Desk", "Finance", "Hotel Admin", "System Manager", "Administrator"].includes(r))} />
+      </div>
     </div>
   )
 }

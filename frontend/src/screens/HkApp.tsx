@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from "react"
-import { BedDouble, Camera, LogOut, Plane, RefreshCw, Star, Clock, PackageSearch, X } from "lucide-react"
+import { BedDouble, Boxes, Camera, LogOut, Plane, RefreshCw, Star, Clock, PackageSearch, X } from "lucide-react"
 import {
   call,
   getCurrentProperty,
   isNetworkError,
   logout,
+  pickOwnProperty,
   uploadTo,
   whoami,
 } from "../lib/api"
@@ -14,9 +15,13 @@ import { cn } from "../lib/utils"
 import { asset } from "../lib/asset"
 import Login from "./Login"
 import HkLaundry from "./HkLaundry"
+import { RoomCount } from "../components/RoomCount"
+import { roomsToCount, type ToCount } from "../lib/roomAssets"
 import { serverError } from "../lib/resource"
-import { cur } from "../lib/money"
+import { cur, fmtAmount, fmtMoney, loadLocale, moneyDigits, moneyLocale } from "../lib/money"
+import { typedAmount } from "../lib/typedAmount"
 import { useT, t as translate } from "../lib/i18n"
+import { hasPerm } from "../lib/can"
 
 
 /** The housekeeper's phone app - big targets, one thumb, zero training. */
@@ -39,6 +44,8 @@ interface HkTask {
   eta: string | null
   overdue: boolean
   media: string[]
+  /** the clean's checklist; on an inspection, what the attendant ticked */
+  checklist?: { step: string; done: boolean }[]
 }
 
 // who may pass an inspection or verify a clean - the server enforces the same rule
@@ -69,7 +76,7 @@ const hkTone: Record<HkRoom["housekeeping_status"], string> = {
 }
 
 export default function HkApp() {
-  const { t } = useT()
+  const { t, tn } = useT()
   const [auth, setAuth] = useState<"loading" | "anon" | "ok">("loading")
   const [supervisor, setSupervisor] = useState(false)
   // a refused action (taken by someone else, not allowed…) - shown, never swallowed
@@ -86,13 +93,28 @@ export default function HkApp() {
   const [logMsg, setLogMsg] = useState<string | null>(null)
   const [charge, setCharge] = useState<{ room: string; num: string; type: string; desc: string; amount: string } | null>(null)
   const [chargeMsg, setChargeMsg] = useState<string | null>(null)
+  // counting a room's items as the guest leaves (kamra.room_assets): today's
+  // departures are listed on the Rooms tab, and any room can be tapped
+  const [counting, setCounting] = useState<{ room: string; num: string; task?: string } | null>(null)
+  const [toCount, setToCount] = useState<ToCount[]>([])
+  const [countMsg, setCountMsg] = useState<{ text: string; missing: boolean } | null>(null)
+  const [roomMenu, setRoomMenu] = useState<HkRoom | null>(null)
+  // "15.000" is fifteen thousand where the property writes it so
+  const chargeAmount = charge ? typedAmount(charge.amount, moneyLocale(), Math.min(moneyDigits(), 3)) : null
 
   const checkAuth = () =>
     whoami()
-      .then((w) => {
+      .then(async (w) => {
+        // before anything is asked for: a phone that only ever opened this
+        // screen holds no hotel yet. No network: retried below with the sign-in
+        // check. Any other refusal keeps the hotel this phone holds.
+        if (w.user !== "Guest")
+          await pickOwnProperty().catch((e) => {
+            if (isNetworkError(e)) throw e
+          })
         setSupervisor(
           w.user === "Administrator" ||
-            (w.roles ?? []).some((r: string) => SUPERVISOR_ROLES.includes(r)),
+            hasPerm(w.can ?? null, w.roles ?? [], "Housekeeping Task", "supervise", SUPERVISOR_ROLES),
         )
         setAuth(w.user === "Guest" ? "anon" : "ok")
       })
@@ -110,6 +132,9 @@ export default function HkApp() {
     call<{ tasks: HkTask[]; rooms: HkRoom[] }>("kamra.api.hk_queue", {
       property: getCurrentProperty(),
     }).then(setData)
+    roomsToCount(getCurrentProperty())
+      .then(setToCount)
+      .catch(() => setToCount([]))
   }, [])
 
   useEffect(() => {
@@ -119,6 +144,13 @@ export default function HkApp() {
     const t = setInterval(load, 20_000) // safety net
     return () => { unsub(); clearInterval(t) }
   }, [auth, load])
+
+  // this screen sits outside the app shell, so it loads the property's
+  // currency and number format itself (a phone that never opened the desk has none)
+  const [, setNumberFormat] = useState("")
+  useEffect(() => {
+    if (auth === "ok") void loadLocale().then((l) => setNumberFormat(l.locale))
+  }, [auth])
 
   async function run(task: string, method: string, params: Record<string, unknown> = {}) {
     setBusy(task)
@@ -208,6 +240,30 @@ export default function HkApp() {
         </p>
       )}
       {task.notes && <p className="mt-2 text-sm text-zinc-500">{task.notes}</p>}
+      {!!task.checklist?.length && (
+        <fieldset className="mt-3 rounded-xl border border-zinc-200 p-3">
+          <legend className="px-1 text-xs font-semibold uppercase tracking-wide text-zinc-500">
+            {task.task_type === "Inspection" ? t("Checklist the attendant ticked") : t("Checklist")}
+          </legend>
+          <ul className="space-y-1">
+            {task.checklist.map((c) => (
+              <li key={c.step}>
+                <label className="flex items-center gap-3 py-1.5 text-base">
+                  <input
+                    type="checkbox"
+                    className="size-5 accent-brand-600"
+                    checked={c.done}
+                    disabled={task.claimable || task.task_type === "Inspection" || busy === task.name}
+                    onChange={(e) => run(task.name, "kamra.housekeeping.hk_tick_checklist",
+                      { step: c.step, done: e.target.checked ? 1 : 0 })}
+                  />
+                  <span className={c.done ? "text-zinc-500 line-through" : ""}>{c.step}</span>
+                </label>
+              </li>
+            ))}
+          </ul>
+        </fieldset>
+      )}
 
       {task.claimable ? (
         <button
@@ -266,6 +322,14 @@ export default function HkApp() {
             </button>
           </div>
         )
+      ) : task.task_type === "Room Check" ? (
+        // the desk is waiting: saving the count finishes the task
+        <button
+          onClick={() => { setCounting({ room: task.room, num: task.room_number, task: task.name }); setCountMsg(null) }}
+          className="mt-3 w-full rounded-xl bg-brand-600 py-3 text-base font-semibold text-white active:bg-brand-700"
+        >
+          {t("Count room items")}
+        </button>
       ) : (
         // accepted/mine: work it
         <>
@@ -355,9 +419,10 @@ export default function HkApp() {
               </button>
             ) : (
               <button
-                disabled={busy === task.name}
+                disabled={busy === task.name || !!task.checklist?.some((c) => !c.done)}
+                title={task.checklist?.some((c) => !c.done) ? t("Tick every checklist step first") : undefined}
                 onClick={() => run(task.name, "kamra.api.hk_update_task", { status: "Done" })}
-                className="flex-1 rounded-xl bg-brand-600 py-3 text-base font-semibold text-white active:bg-brand-700"
+                className="flex-1 rounded-xl bg-brand-600 py-3 text-base font-semibold text-white active:bg-brand-700 disabled:opacity-50"
               >
                 {t("Done ✓")}
               </button>
@@ -439,10 +504,7 @@ export default function HkApp() {
         {view === "mine" && (
           <>
             <p className="mb-3 px-1 text-sm text-zinc-500">
-              {t("{n} task{s} for you - arrivals first", {
-                n: mine.length,
-                s: mine.length === 1 ? "" : "s",
-              })}
+              {tn(mine.length, "{n} task for you - arrivals first", "{n} tasks for you - arrivals first")}
             </p>
             <ul className="space-y-3">
               {mine.map((task) => <TaskCard key={task.name} task={task} />)}
@@ -475,20 +537,39 @@ export default function HkApp() {
           </>
         )}
 
+        {view === "rooms" && toCount.length > 0 && (
+          <section className="mb-3 rounded-2xl border border-violet-200 bg-violet-50 p-3">
+            <h2 className="mb-2 text-sm font-semibold text-violet-900">{t("Guests leaving today - count these rooms")}</h2>
+            <ul className="space-y-2">
+              {toCount.map((r) => (
+                <li key={r.reservation}>
+                  <button
+                    onClick={() => { setCounting({ room: r.room, num: r.room_number }); setCountMsg(null) }}
+                    className={cn(
+                      "flex w-full items-center gap-3 rounded-xl border bg-white px-3 py-2.5 text-left active:bg-zinc-50",
+                      r.counted ? "border-emerald-200" : "border-violet-300",
+                    )}
+                  >
+                    <span className="text-xl font-bold tabular-nums">{r.room_number}</span>
+                    <span className="min-w-0 flex-1 truncate text-sm text-zinc-500">{r.guest_name}</span>
+                    <span className={cn("text-sm font-semibold", r.counted ? "text-emerald-700" : "text-violet-700")}>
+                      {r.counted ? t("counted") : r.left ? t("left - count now") : t("to count")}
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
         {view === "rooms" && (
           <div className="grid grid-cols-3 gap-2">
             {(data?.rooms ?? []).map((r) => (
               <button
                 key={r.name}
-                disabled={r.occupancy_status !== "Occupied"}
-                onClick={() => {
-                  setCharge({ room: r.name, num: r.room_number, type: "Minibar", desc: "", amount: "" })
-                  setChargeMsg(null)
-                }}
+                onClick={() => setRoomMenu(r)}
                 className={cn(
-                  "relative rounded-xl border p-3 text-center",
+                  "relative rounded-xl border p-3 text-center active:brightness-95",
                   hkTone[r.housekeeping_status],
-                  r.occupancy_status === "Occupied" ? "active:brightness-95" : "cursor-default",
                 )}
               >
                 {r.vip ? (
@@ -520,7 +601,7 @@ export default function HkApp() {
         )}
         {view === "rooms" && (
           <p className="mt-3 text-center text-xs text-zinc-400">
-            {t("Tap an occupied room to post minibar or laundry.")}
+            {t("Tap a room to count its items, or to post minibar or laundry to an occupied room.")}
           </p>
         )}
 
@@ -651,6 +732,85 @@ export default function HkApp() {
         </div>
       )}
 
+      {countMsg && (
+        <div
+          role="status"
+          className={cn(
+            "fixed inset-x-3 bottom-16 z-50 flex items-start gap-2 rounded-xl px-3 py-2.5 text-sm shadow-lg",
+            countMsg.missing ? "bg-rose-600 text-white" : "bg-emerald-600 text-white",
+          )}
+        >
+          <span className="flex-1">{countMsg.text}</span>
+          <button onClick={() => setCountMsg(null)} aria-label={t("Dismiss")}>
+            <X className="size-4" />
+          </button>
+        </div>
+      )}
+
+      {roomMenu && (
+        <div className="fixed inset-0 z-50 flex items-end bg-black/40" onClick={() => setRoomMenu(null)}>
+          <div className="w-full space-y-2 rounded-t-2xl bg-white p-4" onClick={(e) => e.stopPropagation()}>
+            <h2 className="mb-1 text-lg font-semibold">{t("Room {num}", { num: roomMenu.room_number })}</h2>
+            <button
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand-600 py-3 text-base font-semibold text-white"
+              onClick={() => {
+                setCounting({ room: roomMenu.name, num: roomMenu.room_number })
+                setCountMsg(null)
+                setRoomMenu(null)
+              }}
+            >
+              <Boxes className="size-5" aria-hidden />
+              {t("Count room items")}
+            </button>
+            {roomMenu.occupancy_status === "Occupied" && (
+              <button
+                className="w-full rounded-xl border border-zinc-300 py-3 text-base font-semibold text-zinc-700"
+                onClick={() => {
+                  setCharge({ room: roomMenu.name, num: roomMenu.room_number, type: "Minibar", desc: "", amount: "" })
+                  setChargeMsg(null)
+                  setRoomMenu(null)
+                }}
+              >
+                {t("Post minibar or laundry")}
+              </button>
+            )}
+            <button className="w-full py-2 text-sm font-medium text-zinc-500" onClick={() => setRoomMenu(null)}>
+              {t("Cancel")}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {counting && (
+        <div className="fixed inset-0 z-50 flex items-end bg-black/40" onClick={() => setCounting(null)}>
+          <div
+            className="max-h-[92vh] w-full overflow-y-auto rounded-t-2xl bg-zinc-50 p-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 className="mb-2 text-lg font-semibold">{t("Count room {num}", { num: counting.num })}</h2>
+            <RoomCount
+              big
+              room={counting.room}
+              task={counting.task}
+              onCancel={() => setCounting(null)}
+              onDone={(missing) => {
+                setCountMsg({
+                  missing: missing.length > 0,
+                  text: missing.length
+                    ? t("Room {num}: missing {items}. The front desk will see it at checkout.", {
+                        num: counting.num,
+                        items: missing.join(", "),
+                      })
+                    : t("Room {num}: all items there.", { num: counting.num }),
+                })
+                setCounting(null)
+                load()
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {charge && (
         <div
           className="fixed inset-0 z-50 flex items-end bg-black/40"
@@ -701,10 +861,15 @@ export default function HkApp() {
                 <input
                   className="w-full rounded-xl border border-zinc-300 px-3 py-3 text-base"
                   placeholder={t("Amount {cur}", { cur: cur() })}
-                  inputMode="numeric"
+                  inputMode={moneyDigits() > 0 ? "decimal" : "numeric"}
                   value={charge.amount}
                   onChange={(e) => setCharge({ ...charge, amount: e.target.value })}
                 />
+                {charge.amount.trim() !== "" && chargeAmount === null && (
+                  <p role="alert" className="rounded-xl bg-rose-50 px-3 py-2.5 text-sm text-rose-800">
+                    {t("Check the amount. Type it like {example}.", { example: fmtAmount(15000) })}
+                  </p>
+                )}
                 <div className="flex gap-2">
                   <button
                     className="flex-1 rounded-xl border border-zinc-300 py-3 text-base font-semibold text-zinc-600"
@@ -713,7 +878,7 @@ export default function HkApp() {
                     {t("Cancel")}
                   </button>
                   <button
-                    disabled={!charge.desc.trim() || !Number(charge.amount) || busy === "charge"}
+                    disabled={!charge.desc.trim() || chargeAmount === null || busy === "charge"}
                     className="flex-1 rounded-xl bg-brand-600 py-3 text-base font-semibold text-white disabled:opacity-50"
                     onClick={async () => {
                       setBusy("charge")
@@ -722,10 +887,10 @@ export default function HkApp() {
                           room: charge.room,
                           charge_type: charge.type,
                           description: charge.desc.trim(),
-                          amount: Number(charge.amount),
+                          amount: chargeAmount,
                         })
                         setChargeMsg(t("Posted {amount} {type} to room {num}.", {
-                          amount: `${cur()}${charge.amount}`,
+                          amount: fmtMoney(chargeAmount),
                           type: charge.type.toLowerCase(),
                           num: charge.num,
                         }))
@@ -737,7 +902,7 @@ export default function HkApp() {
                       }
                     }}
                   >
-                    {t("Post {amount}", { amount: `${cur()}${charge.amount || "0"}` })}
+                    {t("Post {amount}", { amount: chargeAmount === null ? `${cur()}0` : fmtMoney(chargeAmount) })}
                   </button>
                 </div>
               </div>

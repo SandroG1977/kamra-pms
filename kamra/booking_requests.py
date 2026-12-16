@@ -19,7 +19,7 @@ import frappe
 from frappe import _
 from frappe.utils import getdate, now_datetime, nowdate
 
-from kamra.authz import require_roles
+from kamra.authz import require_perm
 
 # an existing cancellation reason, so reports and the cancellation letter
 # need nothing new; the note carries "Request declined: <why>"
@@ -29,9 +29,8 @@ DECLINE_REASON = "Other"
 def _availability(res) -> dict:
 	"""Can this request be accepted right now? {rooms_free, can_accept,
 	blocker}. Read-only: the same checks accept enforces."""
-	from kamra.api import available_rooms
-	from kamra.kamra.doctype.reservation.reservation import (
-		uses_member_rooms, villa_lockout_conflict)
+	from kamra.kamra.doctype.reservation.reservation import villa_lockout_conflict
+	from kamra.siu.availability import free_to_sell
 
 	ci, co = str(res.check_in_date), str(res.check_out_date)
 	if getdate(ci) < getdate(nowdate()):
@@ -43,20 +42,18 @@ def _availability(res) -> dict:
 		return {"rooms_free": 0, "can_accept": False,
 		        "blocker": _("Villa lockout: {0} is booked for these dates.").format(
 			        conflict)}
-	if uses_member_rooms(res.property, res.room_type):
-		return {"rooms_free": 1, "can_accept": True, "blocker": None}
-	free = available_rooms(res.property, res.room_type, ci, co,
-	                       group_booking=res.get("group_booking"))
+	free = free_to_sell(res.property, res.room_type, ci, co,
+	                    for_group=res.get("group_booking"))
 	if not free:
 		return {"rooms_free": 0, "can_accept": False,
 		        "blocker": _("No {0} room is free for these dates.").format(
 			        frappe.db.get_value("Room Type", res.room_type,
 			                            "room_type_name") or res.room_type)}
-	return {"rooms_free": len(free), "can_accept": True, "blocker": None}
+	return {"rooms_free": free, "can_accept": True, "blocker": None}
 
 
 @frappe.whitelist()
-@require_roles("Front Desk", "Kamra Agent")
+@require_perm("Reservation", "handle_stays")
 def booking_requests(property: str):
 	"""Pending Request-to-Book stays (status Requested), oldest first, each
 	with whether it can be accepted right now. Requests hold no inventory
@@ -98,7 +95,7 @@ def _load_request(reservation: str):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Front Desk", "Kamra Agent")
+@require_perm("Reservation", "handle_stays")
 def accept_booking_request(reservation: str, room: str | None = None):
 	"""Accept a Request-to-Book stay: confirm it and take the inventory,
 	assigning a free room of its type (or `room`). Every booking rule runs
@@ -183,7 +180,7 @@ def accept_booking_request(reservation: str, room: str | None = None):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Front Desk", "Kamra Agent")
+@require_perm("Reservation", "handle_stays")
 def decline_booking_request(reservation: str, reason: str):
 	"""Decline a Request-to-Book stay with a reason (required). The stay is
 	cancelled with no cancellation fee - a request was never confirmed - and
@@ -273,6 +270,11 @@ def _notify_guest(res, *, accepted: bool, reason: str | None = None) -> list[str
 				enqueue_after_commit=True, property=res.property,
 				channel="WhatsApp", to=g["phone"], body=body)
 			used.append("whatsapp")
+	# an accept is already emailed as the booking confirmation when the
+	# property turned that on (kamra.guest_messages)
+	from kamra.guest_messages import channels
+	if accepted and "Email" in channels(res.property, "Confirmation"):
+		return used
 	if g.get("email") and _email_ready():
 		try:
 			frappe.sendmail(

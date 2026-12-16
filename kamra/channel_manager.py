@@ -7,8 +7,8 @@ our side of the ledger, the audit log.
 
 Sync model: availability + rates per (room type, day) pushed to the
 provider on demand, on a schedule (hourly cron), and after any booking
-lands. Bookings arrive on one webhook per connection; modifications
-and cancellations match on the OTA's own reference (Reservation.ota_ref).
+lands. Bookings arrive on one webhook per connection, or from the
+provider's feed (pull_bookings); modifications and cancellations match on the OTA's own reference (Reservation.ota_ref).
 """
 
 from __future__ import annotations
@@ -20,10 +20,11 @@ from decimal import Decimal
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, nowdate
+from frappe.utils import add_days, cint, date_diff, nowdate
 
-from kamra.authz import require_roles
+from kamra.authz import require_perm
 from kamra.channels import provider_for
+from kamra.pricing import price_cache
 
 
 # The sites a booking can arrive from. Channel managers spell them their own
@@ -78,44 +79,36 @@ def _connections(property: str | None = None, only_active=True):
 def _mappings(connection: str) -> list[dict]:
 	return frappe.get_all(
 		"Channel Room Mapping", filters={"connection": connection},
-		fields=["room_type", "external_room_id", "external_rate_id", "rate_plan"])
+		fields=["room_type", "external_room_id", "external_rate_id", "rate_plan", "occupancies"])
 
 
-def _sellable(property: str, room_type: str, check_in, check_out) -> int:
-	"""Rooms of a type actually sellable for [check_in, check_out): physical
-	rooms (not out of order) minus every overlapping confirmed/checked-in
-	reservation of that type - ASSIGNED OR NOT - minus unpicked group holds,
-	and nothing at all while the villa <-> room lockout applies.
+def _sellable_by_night(property: str, room_type: str, check_in,
+                       check_out) -> list[int]:
+	"""What a channel may sell of a type on each night of [check_in, check_out):
+	rooms in service (not out of order or blocked) minus every reservation of
+	that type that holds inventory - ASSIGNED OR NOT, unpaid holds included -
+	minus unpicked group holds, and nothing on the nights the villa <-> room
+	lockout applies. Channels get no overbooking allowance.
 
 	Counting unassigned reservations is the point: an OTA booking arrives
 	without a room number, and it must still lower what we offer the OTAs, or
-	the same room sells twice. (The front-desk availability query is a separate
-	path and is unchanged.)"""
-	from kamra.api import _block_hold
-	from kamra.kamra.doctype.reservation.reservation import villa_lockout_conflict
-	# the villa <-> room lockout: a booked whole villa leaves its member
-	# rooms nothing to sell, and a booked member room leaves the villa none
-	if villa_lockout_conflict(property, room_type, check_in, check_out):
-		return 0
-	total = frappe.db.count("Room", {
-		"property": property, "room_type": room_type,
-		"housekeeping_status": ("!=", "Out of Order")})
-	booked = frappe.db.sql(
-		"""SELECT COUNT(*) FROM `tabReservation`
-		   WHERE property = %(p)s AND room_type = %(rt)s
-		     AND status IN ('Confirmed', 'Checked In')
-		     AND check_in_date < GREATEST(%(co)s,
-		                                  DATE_ADD(%(ci)s, INTERVAL 1 DAY))
-		     AND GREATEST(check_out_date,
-		                  DATE_ADD(check_in_date, INTERVAL 1 DAY)) > %(ci)s""",
-		{"p": property, "rt": room_type, "ci": check_in, "co": check_out},
-	)[0][0]
-	hold = _block_hold(property, room_type, check_in, check_out) or 0
-	return max(0, int(total) - int(booked) - int(hold))
+	the same room sells twice. The booking page and the desk calendar count the
+	same stays, through kamra.siu.availability.unsold_by_night, which is asked
+	here once for the whole range."""
+	from kamra.kamra.doctype.reservation.reservation import villa_locked_nights
+	from kamra.siu.availability import unsold_by_night
+	nights = [str(add_days(check_in, i))
+	          for i in range(max(date_diff(check_out, check_in), 1))]
+	left = unsold_by_night(property, room_type, nights, allowance=False)
+	if left is None:  # no rooms of this type to sell
+		return [0] * len(nights)
+	locked = villa_locked_nights(property, room_type, check_in, check_out)
+	return [0 if night in locked else n for night, n in zip(nights, left)]
 
 
-def ari_snapshot(property: str, connection: str, days: int = 90, start=None,
-                 with_rates: bool = True) -> list[dict]:
+@price_cache
+def ari_snapshot(property: str, connection: str | None, days: int = 90, start=None,
+                 with_rates: bool = True, mappings: list | None = None) -> list[dict]:
 	"""Availability + rate per mapped room type per day, in the seam's
 	normalized shape. Availability comes from the same engine the
 	double-booking guard uses; the rate is the pricing engine's one-night
@@ -129,7 +122,8 @@ def ari_snapshot(property: str, connection: str, days: int = 90, start=None,
 	from kamra.kamra.doctype.reservation.reservation import villa_locked_nights
 	from kamra.siu.availability import capacity_by_night, has_active_sius
 
-	mappings = _mappings(connection)
+	if mappings is None:
+		mappings = _mappings(connection)
 	if not with_rates:
 		seen = set()
 		mappings = [m for m in mappings
@@ -163,6 +157,10 @@ def ari_snapshot(property: str, connection: str, days: int = 90, start=None,
 		# nights the villa <-> room lockout takes this type off sale: a
 		# booked villa zeroes its member rooms, a booked room the villa
 		locked = villa_locked_nights(property, m.room_type, start, end)
+		# stays with no room number take no physical room but are sold; asked
+		# once for the whole window, not once a night
+		sellable = _sellable_by_night(property, m.room_type, start, end) \
+			if meta[m.room_type]["total"] else None
 		for i in range(days):
 			d = add_days(start, i)
 			d2 = add_days(d, 1)
@@ -177,14 +175,68 @@ def ari_snapshot(property: str, connection: str, days: int = 90, start=None,
 			else:
 				free = _available_rooms_raw(property, m.room_type, d, d2)
 				avail = max(0, len(free) - (hold or 0))
-			# Both paths must account for stays without a room number.
-			if meta[m.room_type]["total"]:
-				avail = min(avail, _sellable(property, m.room_type, d, d2))
+			# Both paths must account for stays without a room number, and
+			# never offer a blocked room to cover one.
+			if sellable:
+				avail = min(avail, sellable[i])
 			row["days"].append({"date": str(d), "available": avail,
 			                    "rate": rate(m.room_type, d, d2)})
 		out.append(row)
 	_apply_villa_lockout(out, meta)
+	if connection:  # a channel push, not an iCal feed
+		_apply_channel_terms(out, connection)
 	return out
+
+
+def channel_price(rate, mapping):
+	"""`rate` with the mapping's channel markup on top: a percent of the rate
+	or an amount per night, to 2 decimals. Only what goes to a channel is
+	marked up; the desk and the booking page sell the plain price. No price
+	(None or 0) stays as it is."""
+	from decimal import ROUND_HALF_UP
+	value = Decimal(str(mapping.get("markup_value") or 0))
+	if not rate or not value or not mapping.get("markup_type"):
+		return rate
+	r = Decimal(str(rate))
+	r += r * value / 100 if mapping.get("markup_type") == "Percent" else value
+	return r.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def channel_terms(connection: str) -> list:
+	"""Each mapping of a connection with its channel terms (markup, cap)."""
+	return frappe.get_all(
+		"Channel Room Mapping", filters={"connection": connection},
+		fields=["room_type", "external_room_id", "external_rate_id",
+		        "markup_type", "markup_value", "max_rooms"])
+
+
+def _apply_channel_terms(rows: list[dict], connection: str) -> None:
+	"""Push-side channel terms (mutates `rows`), after the villa lockout:
+	  - the room type's rooms kept for direct sales (Room Type
+	    channel_hold_back) come off what the channel may sell
+	  - then the smallest "most rooms for sale" (max_rooms) of the mappings
+	    on that provider room caps it: availability = min(left, cap)
+	  - the row's rate gets its mapping's markup (channel_price)."""
+	terms = channel_terms(connection)
+	caps: dict[str, int] = {}
+	for t in terms:
+		if int(t.max_rooms or 0) > 0:
+			key = str(t.external_room_id)
+			caps[key] = min(caps.get(key, t.max_rooms), t.max_rooms)
+	by_key = {(t.room_type, str(t.external_room_id), str(t.external_rate_id or "")): t
+	          for t in terms}
+	held: dict[str, int] = {}
+	for row in rows:
+		rt = row["room_type"]
+		if rt not in held:
+			held[rt] = int(frappe.db.get_value("Room Type", rt, "channel_hold_back") or 0)
+		cap = caps.get(str(row["external_room_id"]))
+		m = by_key.get((rt, str(row["external_room_id"]), str(row.get("external_rate_id") or "")))
+		for day in row["days"]:
+			left = max(0, int(day["available"]) - held[rt])
+			day["available"] = left if cap is None else min(left, cap)
+			if m and day.get("rate"):
+				day["rate"] = float(channel_price(day["rate"], m))
 
 
 def _one_night_rate(property: str, room_type: str, d, d2) -> float:
@@ -192,7 +244,8 @@ def _one_night_rate(property: str, room_type: str, d, d2) -> float:
 	night cannot be quoted - availability still goes out for that day."""
 	from kamra.pricing import quote, rates_include_levy
 	try:
-		q = quote(property, room_type, str(d), str(d2), 2, 0, check_restrictions=False)
+		q = quote(property, room_type, str(d), str(d2), 2, 0, check_restrictions=False,
+		          booking_window=False)
 		night = q["nightly"][0]
 		rate = float(night["rate"])
 		if rates_include_levy(property):
@@ -253,7 +306,63 @@ def _apply_villa_lockout(rows: list[dict], meta: dict) -> None:
 
 
 @frappe.whitelist()
-@require_roles("Revenue Manager", "Hotel Admin", "Kamra Agent")
+@require_perm("Channel Manager Connection", "view_channels")
+def sync_issues(property: str, days: int = 7) -> dict:
+	"""Read-only: per connection, what did not reach the channel manager
+	(errors) and what went out only in part, is still retrying or is paused
+	(warnings), over the last `days` days (1-30). Errors: a failed last push,
+	outbox rows that gave up, the connection's Error Log titles. Warnings: no
+	room mappings, changes the provider rejected in part, rows waiting to
+	retry, kinds paused by the provider's rate limit."""
+	from kamra.channel_ari import _ARI_PAUSE, KINDS, _now
+
+	days = max(1, min(cint(days) or 7, 30))
+	since = frappe.utils.add_to_date(frappe.utils.now_datetime(), days=-days)
+	row_fields = ["date_from", "date_to", "kinds", "attempts", "detail", "modified"]
+
+	def outbox(**filters):
+		return frappe.get_all("Channel ARI Outbox", filters={**filters, "modified": (">=", since)},
+		                      fields=row_fields, order_by="modified desc", limit=50)
+
+	def row(kind, r):
+		return {"kind": kind, "at": str(r.modified), "detail": r.detail or "",
+		        "date_from": str(r.date_from or ""), "date_to": str(r.date_to or ""),
+		        "kinds": r.kinds, "attempts": cint(r.attempts)}
+
+	out = []
+	for name in _connections(property, only_active=False):
+		c = frappe.get_doc("Channel Manager Connection", name)
+		errors, warnings = [], []
+		if (c.last_push_status or "").startswith("FAILED"):
+			errors.append({"kind": "last_push", "at": str(c.last_push or ""), "detail": c.last_push_status})
+		errors += [row("outbox_failed", r) for r in outbox(connection=name, status="Failed")]
+		# titles only: some messages are tracebacks
+		errors += [{"kind": "error_log", "at": str(e.creation), "detail": e.method}
+		           for e in frappe.get_all(
+		               "Error Log", filters={"creation": (">=", since)},
+		               or_filters=[["method", "like", f"% {name}"], ["method", "like", f"% {name} / %"]],
+		               fields=["method", "creation"], order_by="creation desc", limit=20)]
+		if c.active and not _mappings(name):
+			warnings.append({"kind": "no_mappings", "detail": "No room types are mapped yet."})
+		warnings += [row("rejected", r) for r in outbox(connection=name, status="Sent",
+		                                                detail=("like", "Rejected:%"))]
+		warnings += [row("retrying", r) for r in outbox(connection=name, status="Pending",
+		                                                attempts=(">", 0))]
+		for kind in KINDS:
+			until = frappe.cache.get_value(_ARI_PAUSE.format(connection=name, kind=kind))
+			if until and float(until) > _now():
+				warnings.append({"kind": "paused", "detail": f"{kind} paused by the provider's rate limit",
+				                 "seconds": int(float(until) - _now()) + 1})
+		out.append({"connection": name, "provider": c.provider, "active": bool(c.active),
+		            "last_push": str(c.last_push or ""), "last_push_status": c.last_push_status or "",
+		            "errors": errors, "warnings": warnings})
+	return {"days": days, "connections": out,
+	        "errors": sum(len(c["errors"]) for c in out),
+	        "warnings": sum(len(c["warnings"]) for c in out)}
+
+
+@frappe.whitelist()
+@require_perm("Channel Manager Connection", "sync_channels")
 def push_ari(connection: str, days: int | None = None):
 	"""Push availability + rates for one connection, now. A connection whose
 	adapter takes changes (Channex) queues a full sync on its outbox instead:
@@ -376,7 +485,16 @@ def webhook(connection: str | None = None, **kwargs):
 	except Exception:
 		payload = dict(kwargs)
 
-	events = provider_for(conn.provider).parse_webhook(conn, payload)
+	provider = provider_for(conn.provider)
+	from kamra.guest_inbox import route_webhook
+	if route_webhook(conn, provider, payload):  # a guest message or review (#537)
+		return {"ok": True, "results": [], "queued": True}
+	events = provider.parse_webhook(conn, payload)
+	if not events and hasattr(provider, "booking_feed"):
+		# the notice only names a revision: nothing in it is trusted, the
+		# worker reads the property's feed with its own key
+		enqueue_pull(conn.name)
+		return {"ok": True, "results": [], "queued": True}
 	results = [_apply_event(conn, e) for e in events]
 	return {"ok": True, "results": results}
 
@@ -456,11 +574,13 @@ def _reservations_for_booking(property: str, booking_id: str) -> list[dict]:
 	bookingId, so it must reach all of them."""
 	if not booking_id:
 		return []
+	# the id is OTA text: a literal, never a LIKE pattern ('%' would match all)
+	esc = booking_id.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
 	return frappe.db.sql(
 		"""SELECT name, status, ota_ref FROM `tabReservation`
 		   WHERE property = %(p)s
 		     AND (ota_ref = %(b)s OR ota_ref LIKE %(bl)s)""",
-		{"p": property, "b": booking_id, "bl": booking_id + "-%"},
+		{"p": property, "b": booking_id, "bl": esc + "-%"},
 		as_dict=True)
 
 
@@ -511,6 +631,9 @@ def _apply_event(conn, e: dict, requested_reason: str | None = None) -> dict:
 	"""One normalized OTA event -> the same paths a human would take."""
 	e["channel"] = canonical_channel(e.get("channel")) or "OTA"
 	existing = _locked_live_ota(conn.property, e.get("ota_ref"))
+	if existing and existing.status == "Cancelled" and e["event"] == "modify" \
+			and e.get("reopen"):
+		existing = None
 
 	if e["event"] == "cancel":
 		# A cancel frees the room(s) and - per the property's cancellation
@@ -645,6 +768,24 @@ def _apply_event(conn, e: dict, requested_reason: str | None = None) -> dict:
 	        "reservation": doc.name}
 
 
+def split_held_night(property: str, room_type_doc, gross, exempt) -> tuple:
+	"""(pre-tax room rate, tax %) for one night of a price that is held whole,
+	such as an OTA's total. `gross` is what the guest pays for the night: the
+	tax is inside it, and so is the levy when the property's rates hold it -
+	unless the stay is exempt, which is billed no levy to take out."""
+	from kamra.pricing import rates_include_levy, room_gst_rate, room_net_rate
+
+	if rates_include_levy(property) and not exempt:
+		return room_net_rate(property, room_type_doc, gross, tax_included=True)
+	gst = Decimal(str(room_gst_rate(property, room_type_doc, Decimal(str(gross)))))
+	pre = Decimal(str(gross)) / (1 + gst / 100)
+	gst2 = Decimal(str(room_gst_rate(property, room_type_doc, pre)))
+	if gst2 != gst:  # the slab follows the pre-tax rate
+		gst = gst2
+		pre = Decimal(str(gross)) / (1 + gst / 100)
+	return pre, gst
+
+
 def lock_channel_rates(doc, total_after_tax, nightly=None) -> None:
 	"""Lock an OTA booking's nightly rates from the channel's own prices.
 
@@ -659,7 +800,7 @@ def lock_channel_rates(doc, total_after_tax, nightly=None) -> None:
 		return
 	from frappe.utils import date_diff, getdate
 
-	from kamra.pricing import rates_include_levy, room_gst_rate, room_net_rate, room_rate_digits
+	from kamra.pricing import room_rate_digits
 
 	nights = max(date_diff(doc.check_out_date, doc.check_in_date), 1)
 	dates = [str(add_days(doc.check_in_date, i)) for i in range(nights)]
@@ -673,20 +814,11 @@ def lock_channel_rates(doc, total_after_tax, nightly=None) -> None:
 	scale = total / sum(weights)
 	# the room rate keeps the decimals the property's own bookings keep
 	digits = room_rate_digits(doc.property)
-	levy_inside = rates_include_levy(doc.property)
 	for i, (d, w) in enumerate(zip(dates, weights, strict=True)):
 		gross = round(total - running, 2) if i == nights - 1 else round(w * scale, 2)
 		running += gross
-		if levy_inside:
-			# the OTA's total is the guest's price: the levy comes out of it too
-			pre, gst = room_net_rate(doc.property, rt, gross, tax_included=True)
-		else:
-			gst = Decimal(str(room_gst_rate(doc.property, rt, Decimal(str(gross)))))
-			pre = Decimal(str(gross)) / (1 + gst / 100)
-			gst2 = Decimal(str(room_gst_rate(doc.property, rt, pre)))
-			if gst2 != gst:  # the slab follows the pre-tax rate
-				gst = gst2
-				pre = Decimal(str(gross)) / (1 + gst / 100)
+		# the OTA's total is the guest's price
+		pre, gst = split_held_night(doc.property, rt, gross, doc.get("levy_exempt"))
 		rows.append({"stay_date": d, "rate": round(float(pre), digits),
 		             "gst_rate": float(gst), "meal_amount": 0,
 		             "demand_premium_pct": 0})
@@ -719,15 +851,19 @@ def _release(doc, reason: str, note: str) -> None:
 def process_webhook_events(connection: str, payload: dict) -> None:
 	"""Enqueued worker for an inbound OTA webhook (one delivery = one booking).
 
-	Kept off the request path so the endpoint can answer Aiosell instantly.
-	The whole booking is applied atomically. A capacity refusal rolls back
-	all lines, then retains them as Requested for staff to resolve."""
+	Kept off the request path so the endpoint can answer Aiosell instantly."""
 	conn = frappe.get_doc("Channel Manager Connection", connection)
 	if not conn.active:
 		return
 	events = provider_for(conn.provider).parse_webhook(conn, payload)
-	if not events:
-		return
+	if events:
+		_apply_booking(conn, events)
+
+
+def _apply_booking(conn, events: list[dict]) -> bool:
+	"""Apply one booking's events atomically and commit; True once saved. A
+	capacity refusal rolls back all lines, then retains them as Requested for
+	staff to resolve."""
 	action = events[0].get("event")
 	booking_id = events[0].get("booking_id") or events[0].get("ota_ref")
 	try:
@@ -745,9 +881,72 @@ def process_webhook_events(connection: str, payload: dict) -> None:
 			for e in events:
 				_apply_event(conn, e, requested_reason="OTA overbooking — resolve")
 			frappe.db.commit()  # nosemgrep: frappe-manual-commit -- background worker persists the non-inventory booking for resolution
-			return
+			return True
 		frappe.log_error(
 			title=f"OTA webhook apply failed: {conn.name} / {booking_id}")
+		return False
+	return True
+
+
+def enqueue_pull(connection: str) -> None:
+	"""One feed reader per connection at a time: two at once could apply an
+	older revision over a newer one. A notice that lands while one runs is
+	picked up by the next poll."""
+	frappe.enqueue("kamra.channel_manager.pull_bookings", queue="short",
+	               connection=connection, job_id=f"ota_pull::{connection}",
+	               deduplicate=True, enqueue_after_commit=True)
+
+
+def pull_all_bookings() -> None:
+	"""Every five minutes: read the feed of each active connection that has
+	one, so a lost webhook loses no booking."""
+	for name in _connections():
+		provider = frappe.db.get_value("Channel Manager Connection", name, "provider")
+		try:
+			if hasattr(provider_for(provider), "booking_feed"):
+				enqueue_pull(name)
+		except Exception:
+			frappe.log_error(title=f"OTA booking pull not queued: {name}")
+
+
+def pull_bookings(connection: str) -> None:
+	"""Save every unacknowledged revision of this property, oldest first, and
+	acknowledge each one after its commit. A revision that can't be saved or
+	acknowledged stays in the feed for the next run, and holds back the later
+	revisions of its booking so they are never applied out of order."""
+	conn = frappe.get_doc("Channel Manager Connection", connection)
+	if not conn.active:
+		return
+	provider = provider_for(conn.provider)
+	try:
+		revisions = provider.booking_feed(conn)
+	except Exception:
+		frappe.log_error(title=f"OTA booking feed failed: {conn.name}")
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit -- background worker keeps its error log
+		return
+	held = set()
+	for rev in revisions:
+		booking = rev.get("booking_id") or rev["id"]
+		if rev.get("property_id") != conn.external_property_id or booking in held:
+			continue
+		try:
+			events = provider.parse_webhook(conn, rev)
+			unmapped = sorted({e["room_type_external_id"] for e in events
+			                   if e["event"] != "cancel"
+			                   and not _room_type_for(conn.name, e["room_type_external_id"])})
+			if not events or not events[0]["ota_ref"] or unmapped:
+				frappe.log_error(
+					title=f"OTA booking not saved: {conn.name} / {booking}",
+					message=f"Revision {rev['id']}: unmapped room ids {unmapped}"
+					        if unmapped else f"Revision {rev['id']}: no booking reference")
+			elif _apply_booking(conn, events):
+				provider.ack_booking(conn, rev["id"])
+				continue
+		except Exception:
+			frappe.db.rollback()
+			frappe.log_error(title=f"OTA booking pull failed: {conn.name} / {booking}")
+		held.add(booking)
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit -- background worker keeps its error log past a later rollback
 
 
 def _norm(s: str) -> str:
@@ -755,7 +954,7 @@ def _norm(s: str) -> str:
 
 
 @frappe.whitelist()
-@require_roles("Revenue Manager", "Hotel Admin", "Kamra Agent")
+@require_perm("Channel Manager Connection", "sync_channels")
 def import_room_mappings(connection: str, dry_run: int = 0):
 	"""Property mapping, done once: pull the provider's room + rate-plan codes
 	(via the adapter's fetch_property_details) and map them onto this
@@ -886,7 +1085,9 @@ def _import_rate_plan_mappings(conn, details: dict, index: dict, dry_run: int) -
 				warn("fixed_amount", plan.name, _("Rate plan {0} adds a fixed amount: on the channels it applies every "
 				                                  "night, on direct bookings once per stay.").format(plan.rate_plan_name))
 			row = {"room_type": match, "external_room_id": room_id, "external_rate_id": rate_id,
-			       "rate_plan": plan.name if plan else None}
+			       "rate_plan": plan.name if plan else None,
+			       # several: each gets its own price (channel_ari._night_rates)
+			       "occupancies": ",".join(str(o) for o in rp.get("occupancies") or []) or None}
 			existing = frappe.db.get_value("Channel Room Mapping",
 			                               {"connection": conn.name, "external_rate_id": rate_id}, "name")
 			if dry_run:
@@ -906,7 +1107,7 @@ def _import_rate_plan_mappings(conn, details: dict, index: dict, dry_run: int) -
 
 
 @frappe.whitelist()
-@require_roles("Revenue Manager", "Hotel Admin", "Front Desk", "Kamra Agent")
+@require_perm("Channel Manager Connection", "view_channels")
 def connection_status(property: str):
 	"""The sync-health card: connections, mappings, last push."""
 	out = []
@@ -922,3 +1123,141 @@ def connection_status(property: str):
 			               f"?connection={c.name}",
 		})
 	return out
+
+
+# ---------------------------------------------------------------------------
+# Rate parity and content push (#559)
+# ---------------------------------------------------------------------------
+
+PARITY_MAX_DAYS = 90
+
+
+@frappe.whitelist()
+@require_perm("Channel Manager Connection", "view_channels")
+def rate_parity(connection: str, date_from: str | None = None, days: int | None = None) -> dict:
+	"""Rate parity: the rate the channel manager holds for each mapped rate
+	plan and day (what it sends on to the OTAs) against the rate Kamra last
+	sent it (Channel ARI State). A break is a day whose two rates differ, or
+	that Kamra sent and the channel manager does not have. Days Kamra sent no
+	rate for (stop-sell, never sent) are not compared. `days` defaults to 30,
+	at most 90, from `date_from` (default today).
+
+	{"supported": False, "detail"} when the provider gives no way to read
+	the rates back."""
+	from frappe.utils import getdate
+
+	from kamra.channel_ari import _canon, _load_sent
+	conn = frappe.get_doc("Channel Manager Connection", connection)
+	provider = provider_for(conn.provider)
+	out = {"connection": conn.name, "provider": conn.provider, "breaks": [], "checked": 0}
+	if not hasattr(provider, "fetch_rates"):
+		return dict(out, supported=False, detail=_(
+			"{0} does not let Kamra read back the rates it holds, so parity cannot be checked.").format(conn.provider))
+	days = min(max(int(days or 30), 1), PARITY_MAX_DAYS)
+	start = getdate(date_from or nowdate())
+	end = add_days(start, days - 1)
+	try:
+		held = provider.fetch_rates(conn, str(start), str(end))
+	except Exception as exc:
+		frappe.throw(_("{0} did not answer the rate check: {1}").format(
+			conn.provider, getattr(exc, "detail", None) or str(exc)[:200]))
+	sent = _load_sent(conn.name, "restrictions")
+	for m in _mappings(conn.name):
+		rate_id = str(m.external_rate_id or "")
+		if not rate_id:
+			continue
+		for i in range(days):
+			d = str(add_days(start, i))
+			ours = ((sent.get(rate_id) or {}).get(d) or {}).get("rate")
+			if ours is None:
+				continue
+			out["checked"] += 1
+			theirs = (held.get(rate_id) or {}).get(d)
+			if theirs is not None and _canon(Decimal(str(theirs))) == _canon(Decimal(str(ours))):
+				continue
+			out["breaks"].append({
+				"room_type": m.room_type, "rate_plan": m.rate_plan, "external_rate_id": rate_id,
+				"date": d, "kamra_rate": float(ours),
+				"channel_rate": None if theirs is None else float(theirs)})
+	out["breaks"].sort(key=lambda b: (b["date"], b["room_type"], b["external_rate_id"]))
+	return dict(out, supported=True, date_from=str(start), date_to=str(end))
+
+
+def _photo(url: str | None, caption: str | None = None) -> dict | None:
+	if not url:
+		return None
+	return {"url": frappe.utils.get_url(url) if url.startswith("/") else url, "caption": caption,
+	        "private": url.startswith("/private/")}
+
+
+def _split_list(text: str | None) -> list[str]:
+	return [a.strip() for a in re.split(r"[,\n]", text or "") if a.strip()]
+
+
+def channel_content(conn) -> dict:
+	"""What Kamra sends a channel manager as content: the property's
+	description (booking page text), photos (hero image, then the gallery)
+	and amenities, and the same for each room type mapped on this connection
+	(description, main image then media images, amenities)."""
+	from frappe.utils import strip_html
+	prop = frappe.get_doc("Property", conn.property)
+	content = {"property": {
+		"description": strip_html(prop.get("showcase_description") or "").strip(),
+		"photos": [p for p in [_photo(prop.get("hero_image"))]
+		           + [_photo(g.url, g.caption) for g in prop.get("gallery") or []] if p],
+		"amenities": _split_list(prop.get("property_amenities")),
+	}, "room_types": []}
+	seen = set()
+	for m in _mappings(conn.name):
+		if not m.external_room_id or m.external_room_id in seen:
+			continue
+		seen.add(m.external_room_id)
+		rt = frappe.get_doc("Room Type", m.room_type)
+		content["room_types"].append({
+			"room_type": rt.name, "external_room_id": m.external_room_id,
+			"description": strip_html(rt.description or "").strip(),
+			"photos": [p for p in [_photo(rt.image)]
+			           + [_photo(x.url, x.caption) for x in rt.get("media") or [] if x.media_type == "Image"] if p],
+			"amenities": _split_list(rt.amenities),
+		})
+	return content
+
+
+@frappe.whitelist()
+@require_perm("Channel Manager Connection", "sync_channels")
+def push_content(connection: str) -> dict:
+	"""Send the property's and each mapped room type's description, photos
+	and amenities to the channel manager, and report per item what it
+	accepted: {"supported", "report": [{target, item, status: accepted |
+	rejected, detail}], "accepted", "rejected"}. Photos stored as private
+	files are left out (the channel manager cannot fetch them) and reported.
+	A provider without a content API answers supported False."""
+	conn = frappe.get_doc("Channel Manager Connection", connection)
+	if not conn.active:
+		frappe.throw(_("This connection is not active."))
+	provider = provider_for(conn.provider)
+	out = {"connection": conn.name, "provider": conn.provider, "report": [], "accepted": 0, "rejected": 0}
+	if not hasattr(provider, "push_content"):
+		return dict(out, supported=False, detail=_(
+			"{0} does not take property content from Kamra. Update photos and descriptions in {0} itself.").format(
+			conn.provider))
+	content = channel_content(conn)
+	report = []
+	for target, block in [("property", content["property"])] + [
+			(r["room_type"], r) for r in content["room_types"]]:
+		private = [p for p in block["photos"] if p["private"]]
+		block["photos"] = [p for p in block["photos"] if not p["private"]]
+		report += [{"target": target, "item": "photos", "status": "rejected", "url": p["url"],
+		            "detail": _("Private file: make it public so the channel manager can fetch it.")}
+		           for p in private]
+	try:
+		report = provider.push_content(conn, content) + report
+	except Exception as exc:
+		frappe.throw(_("{0} did not answer the content push: {1}").format(
+			conn.provider, getattr(exc, "detail", None) or str(exc)[:200]))
+	accepted = sum(1 for r in report if r["status"] == "accepted")
+	from kamra.savings import log_action
+	log_action("channel.content_push", "Channel Manager Connection", conn.name, conn.property,
+	           rationale=f"{conn.provider}: {accepted} accepted, {len(report) - accepted} rejected",
+	           channel="API")
+	return dict(out, supported=True, report=report, accepted=accepted, rejected=len(report) - accepted)

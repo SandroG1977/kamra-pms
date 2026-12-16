@@ -36,7 +36,7 @@ each page title lists those roles; Hotel Admin can change all of them.
 | Property | Name, legal name, short code (numbers allowance vouchers; changing it starts a new series, invoice numbers are not affected), logo, country (which selects the tax and invoicing pack), currency, time zone, address, tax registration number, invoice footer (your own lines under the tax note on every invoice, such as a company's CIN and bank details for transfers) | [Country setup](/country-setup) |
 | Stay policies | Check-in and check-out times, minimum stay, free cancellation window, cancellation, no-show and early departure charges, deposits | [Reservations](/reservations) |
 | Privacy & data | How long guest data and messages are kept, the privacy contact | |
-| Front Desk | Arrivals, guest alerts (WhatsApp room charge messages), holds, no-shows and the day view | [Front desk](/front-desk) |
+| Front Desk | Arrivals, guest messages, guest alerts (WhatsApp room charge messages), messages after the stay, holds, no-shows and the day view | [Front desk](/front-desk) |
 | Housekeeping | Task deadlines, room turnover and laundry pricing | [Housekeeping](/housekeeping) |
 | Operations | Guest request deadlines by priority | [Operations](/operations) |
 | F&B | Auto-accept KOT, void slips, table reservation window, kitchen printers, POS speed check | [F&B](/fnb#settings) |
@@ -77,9 +77,11 @@ title), and only IT can change an IT administrator.
 
 ## What each role can do
 
-Roles are fixed bundles: every screen, API call and AI tool checks them on
-the server. You give them under **Settings → Staff & access** (**Add staff**,
-or **Manage** on a row), where each role says in a line what it opens.
+**Settings → Roles & permissions** shows which apps each role opens and
+which settings pages it may change. Every screen, API call and AI tool
+checks the role's permissions on the server. IT can create roles and
+change what each role may do in Desk (Role Permission Manager): see
+[Roles and access](/roles-and-access).
 
 | Role | Day to day |
 | --- | --- |

@@ -30,7 +30,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
-from kamra.authz import assert_property_access, require_roles
+from kamra.authz import assert_property_access, require_perm
 
 POLICIES = ("off", "warn", "block")
 DEFAULT_POLICY = "warn"
@@ -40,7 +40,10 @@ BLOCKED = "CREDIT_BLOCKED"
 
 
 class CreditBlocked(frappe.ValidationError):
-	"""A company's credit check failed and the property blocks it."""
+	"""A company's credit check failed and the property blocks it. `reasons`
+	says why, for a caller that words its own way out."""
+
+	reasons: list | tuple = ()
 
 
 # --- policy ------------------------------------------------------------------
@@ -82,7 +85,10 @@ def can_override() -> bool:
 	Hotel Admin (System Manager / Administrator too), never an agent."""
 	if _is_agent():
 		return False
-	return bool(OVERRIDE_ROLES & set(frappe.get_roles()))
+	# Corporate Account: Override Credit in Role Permission Manager
+	# (defaults: OVERRIDE_ROLES)
+	return frappe.has_permission("Corporate Account", "override_credit",
+	                             ignore_share_permissions=True)
 
 
 # --- the check ---------------------------------------------------------------
@@ -250,11 +256,15 @@ def enforce_company_credit(company: str, property: str, amount: float,
 		return res
 	reason = (override_reason or "").strip()
 	if not reason:
-		frappe.throw(
-			_("{0}: {1} - {2} Credit control blocks this {3}. Finance or a "
-			  "Hotel Admin can override it with a reason.").format(
-				BLOCKED, company, summary, context or _("billing")),
-			CreditBlocked, title=_("Company credit"))
+		try:
+			frappe.throw(
+				_("{0}: {1} - {2} Credit control blocks this {3}. Finance or a "
+				  "Hotel Admin can override it with a reason.").format(
+					BLOCKED, company, summary, context or _("billing")),
+				CreditBlocked, title=_("Company credit"))
+		except CreditBlocked as blocked:
+			blocked.reasons = res["reasons"]
+			raise
 	if _is_agent():
 		frappe.throw(_("{0}: an AI agent can't override a credit block. {1} "
 		               "Ask Finance or a Hotel Admin.").format(BLOCKED, summary),
@@ -289,8 +299,7 @@ def _for_ui(res: dict) -> dict:
 # --- endpoints ---------------------------------------------------------------
 
 @frappe.whitelist()
-@require_roles("Front Desk", "Finance", "Hotel Admin", "Night Auditor",
-               "Revenue Manager", "Kamra Agent")
+@require_perm("Corporate Account", "view_credit")
 def company_credit_status(company: str, property: str, amount: float = 0):
 	"""The credit check for billing `amount` more to a company, without
 	doing anything: what the booking dialog shows before a company stay is
@@ -304,7 +313,9 @@ def company_credit_status(company: str, property: str, amount: float = 0):
 
 def _city_ledger_moves(reservation: str) -> list[tuple[str, str, float]]:
 	"""(folio, company, balance) for every folio of the stay the company
-	pays - what check-out would move to the city ledger."""
+	pays - what check-out would move to the city ledger. The last room of a
+	group in house also moves the group's bill when its company pays it."""
+	from kamra.checkout import group_bill_position
 	from kamra.ledger import company_payer_of
 	out = []
 	for f in frappe.get_all("Folio", filters={"reservation": reservation},
@@ -314,6 +325,10 @@ def _city_ledger_moves(reservation: str) -> list[tuple[str, str, float]]:
 			payer = company_payer_of(f)
 			if payer:
 				out.append((f.name, payer, round(flt(f.balance), 2)))
+	group = group_bill_position(reservation)
+	if group:
+		have = {folio for folio, _c, _b in out}
+		out += [m for m in group["to_city_ledger"] if m[0] not in have]
 	return out
 
 
@@ -333,8 +348,7 @@ def checkout_credit_checks(reservation: str) -> list[dict]:
 
 
 @frappe.whitelist()
-@require_roles("Front Desk", "Finance", "Hotel Admin", "Night Auditor",
-               "Kamra Agent")
+@require_perm("Folio", "view_folio")
 def checkout_credit_preview(reservation: str):
 	"""Before check-out: the credit check for each company the stay's bills
 	would move to, so the desk can warn, or ask Finance / a Hotel Admin to
@@ -362,7 +376,7 @@ def checkout_credit_preview(reservation: str):
 
 
 @frappe.whitelist()
-@require_roles("Front Desk", "Finance", "Hotel Admin", "Revenue Manager")
+@require_perm("Corporate Account", "view_terms")
 def company_credit_terms(company: str, property: str):
 	"""A company's credit terms at one property: limit, credit days and
 	what it owes (for the corporate account editor)."""
@@ -393,7 +407,7 @@ def company_credit_terms(company: str, property: str):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Finance", "Hotel Admin")
+@require_perm("Corporate Account", "set_credit")
 def set_company_credit_terms(company: str, property: str,
                              credit_limit: float | None = None,
                              credit_days: int | None = None,

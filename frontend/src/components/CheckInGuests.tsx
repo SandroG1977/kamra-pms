@@ -16,6 +16,9 @@ import { cn } from "../lib/utils"
 import { Button } from "./ui/button"
 import CameraCapture from "./CameraCapture"
 import IdScan, { type IdRead } from "./IdScan"
+import ChangeGuestDialog from "./ChangeGuestDialog"
+import NationalityList from "./NationalityList"
+import { normalizeNationality } from "../lib/nationalities"
 
 export interface GuestOccupant {
   row: string
@@ -64,11 +67,13 @@ const inputCls =
 
 type Shot = { who: "main" } | { who: number; kind: "id" | "photo" }
 
-export default function CheckInGuests({ reservation, guest, guestName, guestHasPhoto,
+export default function CheckInGuests({ reservation, guest, guestName, guestPhone, onlineCheckIn, guestHasPhoto,
   adults, children, occupants, idTypes, onChanged, onMainRead: fillMain }: {
   reservation: string
   guest: string | null
   guestName: string
+  guestPhone?: string | null
+  onlineCheckIn?: boolean
   guestHasPhoto: boolean
   adults: number
   children: number
@@ -89,10 +94,12 @@ export default function CheckInGuests({ reservation, guest, guestName, guestHasP
   const [scanning, setScanning] = useState<"main" | number | null>(null)
   const [mainRead, setMainRead] = useState<IdRead | null>(null)
   const [shot, setShot] = useState<Shot | null>(null)
+  const [changingGuest, setChangingGuest] = useState(false)
 
   const minor = (d: Draft) => d.age !== "" && Number(d.age) < loc.adult_age
   const noId = (d: Draft) => minor(d) && loc.minor_ids !== "all" &&
-    (!d.nationality || d.nationality.trim().toLowerCase() === loc.default_nationality.trim().toLowerCase())
+    (!d.nationality.trim() ||
+      normalizeNationality(d.nationality).toLowerCase() === normalizeNationality(loc.default_nationality).toLowerCase())
 
   function set(i: number, patch: Partial<Draft>) {
     setRows((r) => r.map((d, j) => (j === i ? { ...d, ...patch } : d)))
@@ -118,7 +125,7 @@ export default function CheckInGuests({ reservation, guest, guestName, guestHasP
       reservation,
       occupants: named.map((d) => ({
         row: d.row, full_name: d.full_name.trim(), age: d.age === "" ? null : Number(d.age),
-        gender: d.gender, nationality: d.nationality, id_type: d.id_type, id_number: d.id_number,
+        gender: d.gender, nationality: normalizeNationality(d.nationality), id_type: d.id_type, id_number: d.id_number,
       })),
     })
     let k = 0
@@ -171,6 +178,7 @@ export default function CheckInGuests({ reservation, guest, guestName, guestHasP
 
   return (
     <section className="space-y-3">
+      <NationalityList id="checkin-guest-nationalities" />
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h4 className="text-sm font-semibold text-zinc-800">
           {t("Everyone staying ({n})", { n: total })}
@@ -185,6 +193,8 @@ export default function CheckInGuests({ reservation, guest, guestName, guestHasP
         <div className="flex flex-wrap items-center gap-2">
           <UserRound className="size-4 text-zinc-400" aria-hidden />
           <span className="min-w-0 flex-1 truncate text-sm font-semibold">{guestName}</span>
+          <button type="button" className="text-xs text-brand-700 underline" disabled={busy}
+            onClick={() => setChangingGuest(true)}>{t("Not the right guest?")}</button>
           <PhotoButton has={guestHasPhoto} disabled={busy || !guest} onClick={() => setShot({ who: "main" })} />
           <Button type="button" variant="outline" disabled={busy} onClick={() => setScanning("main")}>
             <ScanLine className="size-4" />{t("Scan ID")}
@@ -252,7 +262,13 @@ export default function CheckInGuests({ reservation, guest, guestName, guestHasP
                 <input className={inputCls} placeholder={t("ID number")} value={d.id_number} autoComplete="off"
                   onChange={(e) => set(i, { id_number: e.target.value })} />
                 <input className={cn(inputCls, "col-span-2")} placeholder={t("Nationality")} value={d.nationality}
-                  onChange={(e) => set(i, { nationality: e.target.value })} />
+                  list="checkin-guest-nationalities" autoComplete="off"
+                  onFocus={(e) => e.target.select()}
+                  onChange={(e) => set(i, { nationality: e.target.value })}
+                  onBlur={(e) => {
+                    const tidy = normalizeNationality(e.target.value)
+                    if (tidy !== e.target.value) set(i, { nationality: tidy })
+                  }} />
               </>
             )}
           </div>
@@ -284,6 +300,19 @@ export default function CheckInGuests({ reservation, guest, guestName, guestHasP
           facing={shot.who !== "main" && shot.kind === "id" ? "environment" : "user"}
           onUse={(data) => void takeShot(data)}
           onClose={() => setShot(null)}
+        />
+      )}
+      {changingGuest && (
+        <ChangeGuestDialog
+          reservation={reservation}
+          guestName={guestName}
+          guestPhone={guestPhone}
+          onlineCheckIn={onlineCheckIn}
+          onClose={() => setChangingGuest(false)}
+          onDone={() => {
+            setChangingGuest(false)
+            onChanged()
+          }}
         />
       )}
     </section>

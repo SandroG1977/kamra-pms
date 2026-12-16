@@ -17,7 +17,8 @@ from frappe import _
 from frappe.query_builder import Case, Order
 from frappe.utils import add_to_date, get_datetime, now_datetime, time_diff_in_seconds
 
-from kamra.authz import assert_property_access, require_roles
+from kamra.authz import assert_property_access, require_perm
+from kamra.kamra.doctype.service_ticket.service_ticket import linked_counts, linked_tickets
 
 OPS_ROLES = ("Front Desk", "Housekeeping", "Housekeeping Supervisor",
              "Hotel Admin", "Kamra Agent")
@@ -54,7 +55,7 @@ def _minutes_left(due_by) -> int | None:
 
 
 @frappe.whitelist()
-@require_roles(*OPS_ROLES)
+@require_perm("Service Ticket", "work_requests")
 def tickets_search(property: str, view: str = "open", category: str | None = None,
                    priority: str | None = None, q: str | None = None,
                    assignee: str | None = None, older_than_days: int = 0,
@@ -72,7 +73,7 @@ def tickets_search(property: str, view: str = "open", category: str | None = Non
 	unassigned_q = t.assigned_to_user.isnull() | (t.assigned_to_user == "")
 	query = (
 		frappe.qb.from_(t)
-		.select(t.name, t.subject, t.category, t.priority, t.status, t.source, t.room,
+		.select(t.name, t.subject, t.category, t.priority, t.status, t.source, t.room, t.linked_to,
 		        t.guest_name, t.due_by, t.resolved_on, t.breached, t.assigned_to_user,
 		        t.resolved_by, t.first_response_at, t.reopened_count, t.creation)
 		.where(t.property == property)
@@ -108,7 +109,9 @@ def tickets_search(property: str, view: str = "open", category: str | None = Non
 		.run(as_dict=True)
 	)
 	names = _names([r.assigned_to_user for r in rows] + [r.resolved_by for r in rows])
+	group = linked_counts(rows)
 	for r in rows:
+		r["linked_count"] = group.get(r.name, 1) - 1
 		is_open = r.status in OPEN_STATES
 		r["assigned_to_name"] = names.get(r.assigned_to_user)
 		r["resolved_by_name"] = names.get(r.resolved_by)
@@ -132,7 +135,7 @@ def tickets_search(property: str, view: str = "open", category: str | None = Non
 
 
 @frappe.whitelist()
-@require_roles(*OPS_ROLES)
+@require_perm("Service Ticket", "work_requests")
 def ticket_detail(ticket: str):
 	"""One ticket in full: its fields, SLA, and the timeline."""
 	doc = frappe.get_doc("Service Ticket", ticket)
@@ -162,6 +165,7 @@ def ticket_detail(ticket: str):
 	end = get_datetime(doc.resolved_on) if doc.resolved_on else now_datetime()
 	d = doc.as_dict()
 	d.update({
+		"linked": linked_tickets(doc.name, doc.linked_to),
 		"assigned_to_name": names.get(doc.assigned_to_user),
 		"assigned_by_name": names.get(doc.assigned_by),
 		"resolved_by_name": names.get(doc.resolved_by),
@@ -179,7 +183,7 @@ def ticket_detail(ticket: str):
 
 
 @frappe.whitelist()
-@require_roles(*OPS_ROLES)
+@require_perm("Service Ticket", "work_requests")
 def ticket_assignees(property: str):
 	"""Staff a ticket can be handed to."""
 	assert_property_access(property)
@@ -200,7 +204,7 @@ def ticket_assignees(property: str):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles(*OPS_ROLES)
+@require_perm("Service Ticket", "work_requests")
 def assign_ticket(ticket: str, user: str | None = None, note: str | None = None):
 	"""Hand a ticket to someone, or clear the assignee (user empty)."""
 	doc = frappe.get_doc("Service Ticket", ticket)
@@ -220,14 +224,14 @@ def assign_ticket(ticket: str, user: str | None = None, note: str | None = None)
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles(*OPS_ROLES)
+@require_perm("Service Ticket", "work_requests")
 def claim_ticket(ticket: str):
 	"""Take a ticket yourself."""
 	return assign_ticket(ticket, frappe.session.user)
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles(*OPS_ROLES)
+@require_perm("Service Ticket", "work_requests")
 def start_ticket(ticket: str):
 	"""Begin work: moves it to In Progress and, if nobody has it, gives it to you."""
 	doc = frappe.get_doc("Service Ticket", ticket)
@@ -242,7 +246,7 @@ def start_ticket(ticket: str):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles(*OPS_ROLES)
+@require_perm("Service Ticket", "work_requests")
 def add_ticket_note(ticket: str, note: str):
 	"""A comment on the timeline (what was tried, who was called)."""
 	if not (note or "").strip():
@@ -254,7 +258,7 @@ def add_ticket_note(ticket: str, note: str):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles(*OPS_ROLES)
+@require_perm("Service Ticket", "work_requests")
 def resolve_ticket(ticket: str, resolution_note: str | None = None, close: int = 0):
 	"""Mark a ticket solved, recording who did it and what was done."""
 	doc = frappe.get_doc("Service Ticket", ticket)
@@ -271,7 +275,7 @@ def resolve_ticket(ticket: str, resolution_note: str | None = None, close: int =
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles(*OPS_ROLES)
+@require_perm("Service Ticket", "work_requests")
 def reopen_ticket(ticket: str, reason: str):
 	"""A solved ticket that came back. Needs a reason; it is kept in the timeline."""
 	if len((reason or "").strip()) < 3:

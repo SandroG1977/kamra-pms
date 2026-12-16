@@ -87,6 +87,7 @@ export default function BookingEngine() {
         meta_title: doc?.meta_title,
         meta_description: doc?.meta_description,
         google_tag_manager_id: doc?.google_tag_manager_id,
+        ga4_measurement_id: doc?.ga4_measurement_id,
         meta_pixel_id: doc?.meta_pixel_id,
         custom_header_script: doc?.custom_header_script,
         custom_body_script: doc?.custom_body_script,
@@ -863,10 +864,10 @@ export default function BookingEngine() {
                   <div className="border-t border-zinc-200/80 pt-5 space-y-4">
                     <div>
                       <h4 className="text-sm font-semibold text-zinc-900">{translate("Analytics & Tracking")}</h4>
-                      <p className="text-xs text-zinc-500">{translate("Measure visitors, ad campaign performance and booking engine conversion events.")}</p>
+                      <p className="text-xs text-zinc-500">{translate("Visit and booking tracking. Guests are asked to accept before either tracker loads. Leave blank to turn it off.")}</p>
                     </div>
 
-                    <div className="grid gap-4 sm:grid-cols-2">
+                    <div className="grid gap-4 sm:grid-cols-3">
                       <label className="block">
                         <span className="mb-1 block text-sm font-medium text-zinc-600">{translate("Google Tag Manager / GA4 ID")}</span>
                         <input
@@ -876,6 +877,16 @@ export default function BookingEngine() {
                           onChange={(e) => updateField("google_tag_manager_id", e.target.value)}
                         />
                         <p className="mt-1 text-xs text-zinc-400">{translate("Container ID for Google Tag Manager or GA4 measurement ID.")}</p>
+                      </label>
+
+                      <label className="block">
+                        <span className="mb-1 block text-sm font-medium text-zinc-600">{translate("GA4 measurement ID")}</span>
+                        <input
+                          className={inputCls}
+                          placeholder={translate("e.g. G-XXXXXXXXXX")}
+                          value={doc.ga4_measurement_id ?? ""}
+                          onChange={(e) => updateField("ga4_measurement_id", e.target.value)}
+                        />
                       </label>
 
                       <label className="block">

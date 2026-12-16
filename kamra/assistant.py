@@ -45,7 +45,7 @@ if not os.getenv("LANGSMITH_ENDPOINT"):
 	os.environ["LANGSMITH_ENDPOINT"] = "https://api.smith.langchain.com"
 
 from kamra.assistant_privacy import processor_disclosure, scrub_for_llm
-from kamra.authz import require_roles
+from kamra.authz import require_perm
 from kamra.llm_compat import chat_payload, retry_chat_payload
 # one set of booking-reference parameter docs for MCP and the copilot
 from kamra.mcp_tools import (MEAL_PLAN_PARAM,
@@ -285,11 +285,11 @@ EXTRA_TOOLS = {
 		 "room_type": {"type": "string"}}, True, True),
 	"list_holiday_packages": (
 		"list_holiday_packages",
-		"List all Holiday Packages (e.g. Réveillon, Carnaval, Páscoa) with IDs, dates, package_nights, and tiered rates (price_1_pax..price_5_pax).",
+		"List all Holiday Packages (e.g. Reveillon, Carnaval, Pascoa) with IDs, dates, package_nights, and tiered rates (price_1_pax..price_5_pax).",
 		{"include_disabled": {"type": "boolean"}}, True, False),
 	"create_holiday_package": (
 		"create_holiday_package",
-		"Create a new Holiday Package (e.g. Semana Santa, Carnaval, Réveillon) with package_name, start_date, end_date, price_2_pax (base), package_nights, and optional tiered occupancy rates. If a package with the same name already exists, ask the user whether to edit it (update_holiday_package) or create a new one (allow_duplicate_name=true).",
+		"Create a new Holiday Package (e.g. Semana Santa, Carnaval, Reveillon) with package_name, start_date, end_date, price_2_pax (base), package_nights, and optional tiered occupancy rates. If a package with the same name already exists, ask the user whether to edit it (update_holiday_package) or create a new one (allow_duplicate_name=true).",
 		{"package_name": {"type": "string"}, "start_date": {"type": "string"},
 		 "end_date": {"type": "string"}, "price_2_pax": {"type": "number"},
 		 "package_nights": {"type": "integer"}, "room_type": {"type": "string"},
@@ -557,7 +557,8 @@ TOOLS = {
 		"balance) or to_city_ledger=1 for a company with credit. Closes it at 0.",
 		{"group_booking": {"type": "string"}, "mode": {"type": "string"},
 		 "amount": {"type": "number"}, "to_city_ledger": {"type": "integer"},
-		 "reference": {"type": "string"}}, False, True),
+		 "reference": {"type": "string"},
+		 "card_network": {"type": "string"}, "card_last4": {"type": "string"}}, False, True),
 	"pickup_group_room": (
 		"pickup_group_room",
 		"Name a guest into a group's room block (creates their reservation "
@@ -589,7 +590,13 @@ TOOLS = {
 	"check_out": (
 		"check_out",
 		"Check a reservation out. Call checkout_context first and settle what "
-		"it says is owed.",
+		"it says is owed. If it shows room_check, call request_room_check and "
+		"check out once housekeeping has saved the count; you cannot skip it.",
+		{"reservation": {"type": "string"}}, False, True),
+	"request_room_check": (
+		"room_assets.request_room_check",
+		"Ask housekeeping to count the room's items before check-out. Use it "
+		"when checkout_context shows room_check; asking twice keeps one task.",
 		{"reservation": {"type": "string"}}, False, True),
 	"get_folio": (
 		"get_folio",
@@ -612,7 +619,8 @@ TOOLS = {
 		"the stay's open guest folio is used.",
 		{"folio": {"type": "string"}, "reservation": {"type": "string"},
 		 "mode": {"type": "string"},
-		 "amount": {"type": "number"}, "reference": {"type": "string"}}, False, True),
+		 "amount": {"type": "number"}, "reference": {"type": "string"},
+		 "card_network": {"type": "string"}, "card_last4": {"type": "string"}}, False, True),
 	"record_advance": (
 		"record_advance",
 		"Record an advance a guest paid BEFORE arrival (bank transfer, cash, "
@@ -621,7 +629,8 @@ TOOLS = {
 		"reference: ask staff for it first. Use record_payment once the guest "
 		"is in house.",
 		{"reservation": {"type": "string"}, "amount": {"type": "number"},
-		 "mode": {"type": "string"}, "reference": {"type": "string"}},
+		 "mode": {"type": "string"}, "reference": {"type": "string"},
+		 "card_network": {"type": "string"}, "card_last4": {"type": "string"}},
 		False, True),
 	"petty_cash_report": (
 		"cashier.petty_cash_report",
@@ -781,6 +790,7 @@ REPLY_LANGS = {
 	"fil-PH": "Filipino",
 	"vi-VN": "Vietnamese", "vi": "Vietnamese",
 	"sw-TZ": "Swahili",
+	"th-TH": "Thai", "th": "Thai",
 }
 
 
@@ -984,7 +994,7 @@ AI_PROVIDER_PRESETS = (
 
 
 @frappe.whitelist()
-@require_roles("Hotel Admin", "System Manager", "Front Desk")
+@require_perm("Copilot Conversation", "view_presets")
 def provider_presets():
 	"""Dropdown options for Settings — kill 'paste Claude key into OpenAI' tickets."""
 	out = []
@@ -995,8 +1005,26 @@ def provider_presets():
 	return {"presets": out}
 
 
+def check_base_url(url: str | None) -> None:
+	"""The server calls this address and shows the answer, so it must not be
+	a way to reach the server's own network (SSRF). A hotel's admin may point
+	the assistant at a public https provider. A local model (Ollama on this
+	machine or network) is for whoever runs the server: an IT administrator,
+	or site config `kamra_llm_allow_local`."""
+	if not (url or "").strip():
+		return
+	from frappe.utils import cint
+	from kamra.authz import IT_ADMIN
+	if set(IT_ADMIN) & set(frappe.get_roles()) or cint(frappe.conf.get("kamra_llm_allow_local")):
+		return
+	from kamra.webhooks import validate_target_url
+	validate_target_url(url)
+	# ponytail: checked when set, not on every chat call; use webhooks.safe_post
+	# for the chat calls too if DNS rebinding of a saved provider ever matters
+
+
 @frappe.whitelist(methods=["POST"])
-@require_roles("Hotel Admin", "System Manager")
+@require_perm("Copilot Conversation", "configure")
 def test_connection(property: str, base_url: str | None = None,
                     model: str | None = None, api_key: str | None = None):
 	"""One cheap Chat Completions call with no tools. Returns the provider
@@ -1031,8 +1059,12 @@ def test_connection(property: str, base_url: str | None = None,
 				"status": 502,
 			}
 
-	key = (api_key or "").strip() or (
-		s.get_password("api_key", raise_exception=False) if s else None)
+	check_base_url(base_url)
+	saved_base = ((s.base_url if s else None) or "").rstrip("/")
+	key = (api_key or "").strip()
+	# the saved key goes to the saved provider only, never to an address typed here
+	if not key and s and (not base_url or base_url.rstrip("/") == saved_base):
+		key = s.get_password("api_key", raise_exception=False)
 	if not key:
 		frappe.throw("No API key — paste one, or save Settings first.")
 	if key.lower().startswith("sk-ant-"):
@@ -1053,7 +1085,7 @@ def test_connection(property: str, base_url: str | None = None,
 	t0 = time.monotonic()
 	try:
 		resp = requests.post(f"{base}/chat/completions", headers=headers,
-		                     json=body, timeout=30)
+		                     json=body, timeout=30, allow_redirects=False)
 	except requests.RequestException as e:
 		return {"ok": False, "error": f"Could not reach {base}: {e}",
 		        "base_url": base, "model": mdl}
@@ -1132,6 +1164,9 @@ def _tool_allowed(name: str) -> bool:
 			return False
 
 	fn = _resolve(TOOLS[name][0])
+	perm = getattr(fn, "_kamra_perm", None)
+	if perm:
+		return frappe.has_permission(*perm, ignore_share_permissions=True)
 	allowed = getattr(fn, "_kamra_roles", None)
 	if not allowed:
 		return True
@@ -1381,8 +1416,9 @@ def _run_tool(name: str, args: dict, property: str):
 		             frappe.PermissionError)
 	fn_name, _desc, params, inject, mutating = TOOLS[name]
 	fn = _resolve(fn_name)
-	clean = {k: v for k, v in args.items()
-	         if k in params and v not in (None, "")}
+	from kamra.guest_contact import drop_masked, for_viewer
+	clean = drop_masked({k: v for k, v in args.items()
+	                     if k in params and v not in (None, "")})
 	if inject:
 		clean["property"] = property
 	_assert_this_property(clean, property)
@@ -1427,7 +1463,8 @@ def _run_tool(name: str, args: dict, property: str):
 	_note_refs(clean, result)
 	if name == "quote":
 		_note_quote(clean, result)
-	result = json.loads(frappe.as_json(result))
+	# masked before the model sees it, so it can't repeat a hidden number
+	result = for_viewer(json.loads(frappe.as_json(result)))
 	result = _AGENT_VIEW[name](result) if name in _AGENT_VIEW else result
 	return _with_money_text(result, property, frappe.get_cached_value("Property", property, "currency"))
 
@@ -1519,7 +1556,7 @@ def _ask_via_irca(property: str, messages: list):
 
 
 @frappe.whitelist()
-@require_roles("Front Desk", "Finance", "Revenue Manager")
+@require_perm("Copilot Conversation", "ask_agent")
 @traceable(run_type="chain", name="UnitHOS PMS Agent")
 def ask(property: str, messages, lang: str | None = None):
 	"""One Kamra Agent turn: history in, answer out. The model may call
@@ -1635,7 +1672,7 @@ def ask(property: str, messages, lang: str | None = None):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Front Desk", "Finance", "Revenue Manager")
+@require_perm("Copilot Conversation", "ask_agent")
 @traceable(run_type="chain", name="UnitHOS PMS Agent (Stream)")
 def ask_stream(property: str, messages, lang: str | None = None):
 	"""Streaming Kamra Agent turn (Server-Sent Events). Governed tools run FIRST
@@ -1848,7 +1885,7 @@ the docs (github.com/Kamra-PMS/kamra-pms/tree/main/docs)."""
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Front Desk", "Finance", "Revenue Manager", "Housekeeping")
+@require_perm("Copilot Conversation", "ask_help")
 def help_ask(property: str, messages):
 	"""Streaming how-to help (SSE). No tools, no data access - just explains
 	how to use Kamra, grounded in the app's features. Reuses the property's
@@ -1955,7 +1992,7 @@ def _own_convo(name):
 
 
 @frappe.whitelist()
-@require_roles(*CONVO_ROLES)
+@require_perm("Copilot Conversation", "keep_conversations")
 def list_conversations(property: str):
 	"""The signed-in user's chats for this property, most recent first."""
 	return frappe.get_all(
@@ -1966,7 +2003,7 @@ def list_conversations(property: str):
 
 
 @frappe.whitelist()
-@require_roles(*CONVO_ROLES)
+@require_perm("Copilot Conversation", "keep_conversations")
 def get_conversation(name: str):
 	_own_convo(name)
 	doc = frappe.get_doc("Copilot Conversation", name)
@@ -1977,7 +2014,7 @@ def get_conversation(name: str):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles(*CONVO_ROLES)
+@require_perm("Copilot Conversation", "keep_conversations")
 def create_conversation(property: str, title: str = "New chat"):
 	doc = frappe.new_doc("Copilot Conversation")
 	doc.property = property
@@ -1989,7 +2026,7 @@ def create_conversation(property: str, title: str = "New chat"):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles(*CONVO_ROLES)
+@require_perm("Copilot Conversation", "keep_conversations")
 def save_conversation(name: str, messages, title: str | None = None):
 	_own_convo(name)
 	if isinstance(messages, str):
@@ -2003,7 +2040,7 @@ def save_conversation(name: str, messages, title: str | None = None):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles(*CONVO_ROLES)
+@require_perm("Copilot Conversation", "keep_conversations")
 def rename_conversation(name: str, title: str):
 	_own_convo(name)
 	frappe.db.set_value("Copilot Conversation", name, "title",
@@ -2013,7 +2050,7 @@ def rename_conversation(name: str, title: str):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles(*CONVO_ROLES)
+@require_perm("Copilot Conversation", "keep_conversations")
 def delete_conversation(name: str):
 	_own_convo(name)
 	frappe.delete_doc("Copilot Conversation", name, ignore_permissions=True)

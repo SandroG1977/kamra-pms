@@ -8,11 +8,13 @@ import { serverError, type Row } from "../lib/resource"
 import LinkedRecords from "./LinkedRecords"
 import { Badge } from "./ui/badge"
 import { Button } from "./ui/button"
-import { cur, moneyLocale, useLocale } from "../lib/money"
+import { cur, useLocale, fmtAmount } from "../lib/money"
 import { t as translate, useUILanguage } from "../lib/i18n"
 import { useCashierAuth } from "../lib/cashierAuth"
 import CheckInDialog from "./CheckInDialog"
 import CheckOutDialog from "./CheckOutDialog"
+import { CardNetworkPicker } from "./CardNetworkPicker"
+import { cardArgs, cardProblem, isCard } from "../lib/cardNetwork"
 
 /** One group, in the order the desk works it. A "What to do next" box
  *  follows the group's stage (quotation, before arrival, arrival day, in
@@ -49,6 +51,8 @@ interface Guest {
 }
 interface Detail {
   business_date?: string
+  /** housekeeping counts each room before it can be checked out */
+  room_check_before_checkout?: 0 | 1
   group: {
     name: string
     group_name: string
@@ -133,7 +137,7 @@ function summarize(results: RoomResult[], doneLabel: string): string {
 
 const short = (rt: string) => rt.split("-").pop() ?? rt
 const inr = (n: number) =>
-  `${cur()}` + Number(n || 0).toLocaleString(moneyLocale(), { maximumFractionDigits: 0 })
+  `${cur()}` + fmtAmount(n || 0)
 const todayLocal = () => {
   const x = new Date()
   return `${x.getFullYear()}-${`${x.getMonth() + 1}`.padStart(2, "0")}-${`${x.getDate()}`.padStart(2, "0")}`
@@ -164,11 +168,11 @@ export default function GroupControl({
   const [blocks, setBlocks] = useState<BlockDraft[]>([])
   const [cutoff, setCutoff] = useState("")
   const [terms, setTerms] = useState({ attrition_pct: "", deposit_due: "" })
-  const [deposit, setDeposit] = useState<{ amount: string; mode: string } | null>(null)
+  const [deposit, setDeposit] = useState<{ amount: string; mode: string; network?: string; last4?: string } | null>(null)
   // one key per Take deposit press; reused on retry (#550)
   const [depositKey, setDepositKey] = useState(newIdempotencyKey)
   const [pick, setPick] = useState({ room_type: "", guest_name: "", phone: "" })
-  const [settle, setSettle] = useState<{ mode: string; amount: string; cityLedger: boolean } | null>(null)
+  const [settle, setSettle] = useState<{ mode: string; amount: string; cityLedger: boolean; network?: string; last4?: string } | null>(null)
   const [checkingIn, setCheckingIn] = useState<string | null>(null)
   const [checkingOut, setCheckingOut] = useState<string | null>(null)
   // rooms checked in by the group button that still have steps to finish
@@ -251,11 +255,12 @@ export default function GroupControl({
     })
 
   /** an advance for the whole group, paid into the group bill */
-  const takeDeposit = (amount: number, mode: string) =>
+  const takeDeposit = (amount: number, mode: string, card?: { network?: string; last4?: string }) =>
     act(async () => {
       const { folio } = await call<{ folio: string }>("kamra.api.group_master_folio", { group_booking: name })
       await call("kamra.api.add_folio_payment", {
         folio, mode, amount, kind: "Advance", idempotency_key: depositKey,
+        ...cardArgs(mode, card?.network, card?.last4),
       })
       setDepositKey(newIdempotencyKey())
       setDeposit(null)
@@ -333,7 +338,7 @@ export default function GroupControl({
     )
   const openSettle = () => {
     setTab("bill")
-    setSettle({ mode: loc.payment_modes[0] ?? "Cash", amount: String(Math.round(groupBillDue) || ""), cityLedger: !!g.company })
+    setSettle({ mode: loc.payment_modes[0] ?? "Cash", amount: groupBillDue > 0 ? String(groupBillDue) : "", cityLedger: !!g.company })
   }
   const openDeposit = () => {
     setTab("bill")
@@ -569,6 +574,19 @@ export default function GroupControl({
                   )
                 }
               >{translate("Check out ({v0})", { v0: String(coCount) })}</Button>
+              {!!d.room_check_before_checkout && coCount > 0 && (
+                <Button
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() =>
+                    groupAction(
+                      "kamra.room_assets.group_room_checks", { group_booking: name },
+                      translate("Ask housekeeping to check {v0} room(s) before check-out?", { v0: String(coCount) }),
+                      translate("room checks requested"),
+                    )
+                  }
+                >{translate("Request room checks ({v0})", { v0: String(coCount) })}</Button>
+              )}
               {noRoomCount > 0 && (
                 <Button variant="outline" disabled={busy} onClick={giveRooms}>
                   {translate("Give room numbers ({v0})", { v0: String(noRoomCount) })}
@@ -1014,7 +1032,13 @@ export default function GroupControl({
                       onChange={(e) => setDeposit({ ...deposit, mode: e.target.value })}>
                       {loc.payment_modes.map((m) => <option key={m} value={m}>{translate(m)}</option>)}
                     </select>
-                    <Button disabled={busy || !(Number(deposit.amount) > 0)} onClick={() => takeDeposit(Number(deposit.amount), deposit.mode)}>
+                    {isCard(deposit.mode) && (
+                      <div className="basis-full">
+                        <CardNetworkPicker network={deposit.network} last4={deposit.last4} onChange={(patch) => setDeposit({ ...deposit, ...patch })} />
+                      </div>
+                    )}
+                    <Button disabled={busy || !(Number(deposit.amount) > 0) || !!cardProblem(deposit.mode, deposit.network, deposit.last4)}
+                      onClick={() => takeDeposit(Number(deposit.amount), deposit.mode, deposit)}>
                       {translate("Receive")}
                     </Button>
                     <Button variant="outline" onClick={() => setDeposit(null)}>{translate("Cancel")}</Button>
@@ -1058,10 +1082,15 @@ export default function GroupControl({
                         </select>
                         <input type="number" className={`${inputSm} w-32`} value={settle.amount}
                           onChange={(e) => setSettle({ ...settle, amount: e.target.value })} />
+                        {isCard(settle.mode) && (
+                          <div className="basis-full">
+                            <CardNetworkPicker network={settle.network} last4={settle.last4} onChange={(patch) => setSettle({ ...settle, ...patch })} />
+                          </div>
+                        )}
                       </>
                     )}
                     <Button
-                      disabled={busy}
+                      disabled={busy || (!settle.cityLedger && !!cardProblem(settle.mode, settle.network, settle.last4))}
                       onClick={() =>
                         act(async () => {
                           const out = await call<{ closed: boolean; invoice_number?: string; warning?: string }>(
@@ -1071,6 +1100,7 @@ export default function GroupControl({
                               mode: settle.cityLedger ? null : settle.mode,
                               amount: settle.cityLedger ? null : Number(settle.amount) || null,
                               to_city_ledger: settle.cityLedger ? 1 : 0,
+                              ...(settle.cityLedger ? {} : cardArgs(settle.mode, settle.network, settle.last4)),
                             },
                           )
                           setSettle(null)

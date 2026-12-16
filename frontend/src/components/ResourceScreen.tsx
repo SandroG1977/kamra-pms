@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useState,
+  Fragment,
   Suspense,
   type ComponentType,
   type ReactNode,
@@ -22,8 +23,14 @@ import { frappeFetch } from "../lib/api"
 import { Badge } from "./ui/badge"
 import { Button } from "./ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "./ui/card"
+import { Switch } from "./ui/switch"
 import ImageField from "./ImageField"
+import ChoiceGroupsField from "./ChoiceGroupsField"
+import TagPills from "./TagPills"
+import MadeRecipe from "./MadeRecipe"
 import { fmtAmount } from "../lib/money"
+import { fmtUnitCost } from "../lib/stockCost"
+import { formPayload, isLocked } from "../lib/formPayload"
 import { useT, t as translate, useUILanguage } from "../lib/i18n"
 import { useAuth } from "../lib/auth"
 import { downloadCsv } from "../lib/csv"
@@ -104,12 +111,17 @@ export interface FieldSpec {
     | "currency"
     | "select"
     | "check"
+    | "switch" // a 0/1 field shown as Settings' on/off switch, label left and switch right
     | "date"
     | "link"
     | "readonly"
     | "password"
     | "image"
     | "tags"
+    | "text" // several lines, e.g. one checklist step per line
+    // the dish's choice groups (milk, ice, extras) as ticks; the rows live in the `modifier_groups` child table
+    | "choice_groups"
+    | "recipe" // an ingredient made here: its batch recipe, a child table
   options?: string[] // for select / tags (static fallback)
   /** Load options from Settings → F&B → Menu master lists */
   optionsFrom?: MenuMasterKey
@@ -121,8 +133,16 @@ export interface FieldSpec {
   /** link options only from the current property (the target has a `property` field) */
   linkPropertyScoped?: boolean
   required?: boolean
+  /** its own row, at half the form's width (the levy fields stack one under another) */
+  ownRow?: boolean
+  /** what a NEW row starts with, when the doctype's own default is not empty/off */
+  defaultValue?: unknown
   hint?: string // for image: recommended size/format
   dependsOn?: (draft: Record<string, unknown>) => boolean
+  /** Saved only when changed here, so an old value can't overwrite a newer one. */
+  onlyIfChanged?: boolean
+  /** Text fields: read-only while this field of the saved record is set. */
+  lockedBy?: string
   /** Block dates before today unless the user may backdate (Finance / Hotel Admin). */
   notPast?: boolean
 }
@@ -137,6 +157,8 @@ export interface ScreenConfig {
     badge?: boolean
     /** Map a Check field (0/1) to Active / Disabled badges. */
     statusCheck?: boolean
+    /** A cost per unit: keeps the decimals a small unit needs. */
+    format?: "unitCost"
   }[]
   form: FieldSpec[]
   propertyScoped?: boolean
@@ -193,38 +215,12 @@ function TagsInput(props: {
     props.onChange(next.join(", "))
   }
   return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap gap-1.5">
-        {selected.length === 0 && (
-          <span className="text-xs text-zinc-400">{props.t("None selected")}</span>
-        )}
-        {selected.map((tag) => (
-          <button
-            key={tag}
-            type="button"
-            onClick={() => toggle(tag)}
-            className="inline-flex items-center gap-1 rounded-full border border-brand-200 bg-brand-50 px-2.5 py-0.5 text-xs font-medium text-brand-800 hover:bg-brand-100"
-          >
-            {props.t(tag)}
-            <span aria-hidden className="text-brand-500">×</span>
-          </button>
-        ))}
-      </div>
-      {available.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
-          {available.map((tag) => (
-            <button
-              key={tag}
-              type="button"
-              onClick={() => toggle(tag)}
-              className="rounded-full border border-zinc-200 bg-white px-2.5 py-0.5 text-xs text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50"
-            >
-              + {props.t(tag)}
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
+    <TagPills
+      selected={selected.map((tag) => ({ key: tag, label: props.t(tag) }))}
+      available={available.map((tag) => ({ key: tag, label: props.t(tag) }))}
+      onToggle={toggle}
+      noneSelected={props.t("None selected")}
+    />
   )
 }
 
@@ -294,6 +290,10 @@ function FieldInput(props: {
   /** Translate display labels; API values stay English. */
   t: (s: string) => string
   canBackdate?: boolean
+  locked?: boolean
+  /** the form so far and the row's name, for a field that reads them */
+  draft?: Record<string, unknown>
+  recordName?: string
 }) {
   useUILanguage()
   const { spec, value, onChange, t, canBackdate } = props
@@ -302,6 +302,11 @@ function FieldInput(props: {
     spec.options ||
     []
   switch (spec.type) {
+    case "recipe":
+      return (
+        <MadeRecipe value={value} onChange={onChange}
+          draft={props.draft ?? {}} recordName={props.recordName} />
+      )
     case "tags":
       return (
         <TagsInput
@@ -354,6 +359,14 @@ function FieldInput(props: {
           onChange={(e) => onChange(e.target.checked ? 1 : 0)}
         />
       )
+    case "switch":
+      return (
+        <Switch
+          on={Boolean(Number(value ?? 0))}
+          label={spec.label}
+          onToggle={() => onChange(Number(value ?? 0) ? 0 : 1)}
+        />
+      )
     case "date":
       return (
         <input
@@ -375,6 +388,15 @@ function FieldInput(props: {
           onChange={(e) =>
             onChange(e.target.value === "" ? null : Number(e.target.value))
           }
+        />
+      )
+    case "text":
+      return (
+        <textarea
+          rows={6}
+          className={inputCls}
+          value={String(value ?? "")}
+          onChange={(e) => onChange(e.target.value)}
         />
       )
     case "readonly":
@@ -415,11 +437,14 @@ function FieldInput(props: {
       }))
       const rawValue = String(value ?? "")
       const selected = suggestions.find((option) => option.value === rawValue)
+      // a text field may suggest fixed options too, while still taking any text
+      const suggests = !!spec.optionsFrom || (spec.type === "data" && !!spec.options)
       return (
         <>
           <input
             className={inputCls}
-            list={spec.optionsFrom ? `masters-${spec.field}` : undefined}
+            disabled={props.locked}
+            list={suggests ? `masters-${spec.field}` : undefined}
             value={selected?.label ?? rawValue}
             onChange={(e) => {
               const entered = e.target.value
@@ -428,7 +453,7 @@ function FieldInput(props: {
               onChange(suggestion?.value ?? entered)
             }}
           />
-          {spec.optionsFrom && suggestions.length > 0 && (
+          {suggests && suggestions.length > 0 && (
             <datalist id={`masters-${spec.field}`}>
               {suggestions.map((option) => (
                 <option key={option.value} value={option.label} />
@@ -439,6 +464,12 @@ function FieldInput(props: {
       )
     }
   }
+}
+
+function FieldWrap({ as: Tag, ...props }: {
+  as: "label" | "div"; className: string; children: ReactNode
+}) {
+  return <Tag {...props} />
 }
 
 const BADGE_TONES: Record<string, "green" | "sky" | "amber" | "rose" | "zinc"> = {
@@ -473,6 +504,8 @@ export function ResourceScreen({
   const [rows, setRows] = useState<Row[]>([])
   const [editing, setEditing] = useState<Row | "new" | null>(null)
   const [draft, setDraft] = useState<Record<string, unknown>>({})
+  // the record as the form opened it, to tell what was changed (null: new)
+  const [loaded, setLoaded] = useState<Record<string, unknown> | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [linkOptions, setLinkOptions] = useState<Record<string, string[]>>({})
@@ -502,7 +535,19 @@ export function ResourceScreen({
   }
   const visibleCols = config.columns.filter((c) => !hiddenCols.has(c.field))
   const [debounced, setDebounced] = useState("")
-  const [filterVals, setFilterVals] = useState<Record<string, string>>({})
+  // a link from another screen (a Today tile) can open the list filtered:
+  // ?status=Cancelled&from=&to= (the date filter), ?on=<field>:<date> (one
+  // day of any date field, e.g. on=creation:2026-12-12)
+  const [urlQ] = useState(() => new URLSearchParams(window.location.search))
+  const [filterVals, setFilterVals] = useState<Record<string, string>>(() =>
+    Object.fromEntries((config.filters ?? [])
+      .filter((f) => urlQ.get(f.field))
+      .map((f) => [f.field, urlQ.get(f.field) as string])))
+  const [onDay, setOnDay] = useState(() => urlQ.get("on") ?? "")
+  const onFilters = (): (string | number)[][] => {
+    const [field, day] = onDay.split(":")
+    return field && day ? [[field, ">=", day], [field, "<=", `${day} 23:59:59.999999`]] : []
+  }
   const [filterOpts, setFilterOpts] = useState<Record<string, Opt[]>>({})
   useEffect(() => {
     for (const f of config.filters ?? []) {
@@ -514,8 +559,8 @@ export function ResourceScreen({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config.doctype])
-  const [dateFrom, setDateFrom] = useState("")
-  const [dateTo, setDateTo] = useState("")
+  const [dateFrom, setDateFrom] = useState(() => urlQ.get("from") ?? "")
+  const [dateTo, setDateTo] = useState(() => urlQ.get("to") ?? "")
   const [page, setPage] = useState(0)
 
   const pageSize = config.pageSize ?? 0
@@ -531,7 +576,7 @@ export function ResourceScreen({
   }, [search])
 
   // any search/filter change resets to the first page
-  useEffect(() => setPage(0), [debounced, filterVals, dateFrom, dateTo])
+  useEffect(() => setPage(0), [debounced, filterVals, dateFrom, dateTo, onDay])
 
   const load = useCallback(() => {
     const filters: (string | number)[][] = []
@@ -543,6 +588,7 @@ export function ResourceScreen({
       if (dateFrom) filters.push([config.dateFilter.field, ">=", dateFrom])
       if (dateTo) filters.push([config.dateFilter.field, "<=", dateTo])
     }
+    filters.push(...onFilters())
     const orFilters =
       debounced && config.searchFields?.length
         ? config.searchFields.map((f) => [f, "like", `%${debounced}%`])
@@ -561,7 +607,7 @@ export function ResourceScreen({
       })
       .catch((e) => setError(serverError(e)))
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config.doctype, debounced, filterVals, page, dateFrom, dateTo])
+  }, [config.doctype, debounced, filterVals, page, dateFrom, dateTo, onDay])
 
   useEffect(load, [load])
 
@@ -591,6 +637,7 @@ export function ResourceScreen({
       if (dateFrom) filters.push([config.dateFilter.field, ">=", dateFrom])
       if (dateTo) filters.push([config.dateFilter.field, "<=", dateTo])
     }
+    filters.push(...onFilters())
     const orFilters =
       debounced && config.searchFields?.length
         ? config.searchFields.map((f) => [f, "like", `%${debounced}%`])
@@ -646,8 +693,10 @@ export function ResourceScreen({
       const defaults: Record<string, unknown> = {}
       for (const spec of config.form) {
         if (spec.type === "date" && spec.notPast) defaults[spec.field] = isoToday()
+        if (spec.defaultValue !== undefined) defaults[spec.field] = spec.defaultValue
       }
       setDraft(defaults)
+      setLoaded(null)
       return
     }
     // List rows only carry column fields - fetch the full document so
@@ -659,24 +708,21 @@ export function ResourceScreen({
       return copy
     }
     setDraft(withoutSecrets(row))
+    setLoaded(withoutSecrets(row))
     frappeFetch<{ data: Row }>(
       `/api/resource/${encodeURIComponent(config.doctype)}/${encodeURIComponent(row.name)}`,
     )
-      .then((r) => setDraft(withoutSecrets(r.data)))
+      .then((r) => {
+        setDraft(withoutSecrets(r.data))
+        setLoaded(withoutSecrets(r.data))
+      })
       .catch((e) => setError(serverError(e)))
   }
 
   async function save() {
     setBusy(true)
     try {
-      // Only persist form fields - never the raw list-row or full-doc dump.
-      const payload: Record<string, unknown> = {}
-      for (const f of config.form) {
-        if (f.type === "readonly") continue
-        // an empty secret keeps the stored one
-        if (f.type === "password" && !draft[f.field]) continue
-        if (f.field in draft) payload[f.field] = draft[f.field]
-      }
+      const payload = formPayload(config.form, draft, editing === "new" ? null : loaded)
       if (config.propertyScoped) payload.property = getCurrentProperty()
       if (editing === "new") {
         await createResource(config.doctype, payload)
@@ -708,8 +754,10 @@ export function ResourceScreen({
 
   return (
     <Card>
-      <CardHeader>
-        <div>
+      <CardHeader className="flex-wrap gap-x-4 gap-y-2">
+        {/* the title and description take the room the buttons leave and wrap inside it, so a long description
+            never squeezes the buttons (a button's label stays on one line); on a phone the buttons drop below */}
+        <div className="min-w-0 flex-1 basis-56">
           <CardTitle>{t(config.title)}</CardTitle>
           {config.description && (
             <p className="mt-0.5 text-xs text-zinc-400">
@@ -717,7 +765,7 @@ export function ResourceScreen({
             </p>
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex max-w-full flex-none flex-wrap items-center gap-2">
           {headerAction}
           {config.allowCreate !== false && (
             <Button onClick={() => openEdit("new")}>
@@ -768,6 +816,18 @@ export function ResourceScreen({
                     ))}
               </select>
             ))}
+            {onDay && (
+              <button type="button" onClick={() => setOnDay("")}
+                className="rounded-full border border-brand-200 bg-brand-50 px-3 py-1 text-xs font-medium text-brand-800 hover:bg-brand-100">
+                {onDay.startsWith("creation:")
+                  ? t("Booked on {date}", { date: onDay.split(":")[1] })
+                  : onDay.startsWith("cancelled_on:")
+                    ? t("Cancelled on {date}", { date: onDay.split(":")[1] })
+                    : onDay}{" "}
+                <span aria-hidden>×</span>
+                <span className="sr-only">{t("Clear filter")}</span>
+              </button>
+            )}
             {config.dateFilter && (
               <div className="flex items-center gap-1.5 text-sm text-zinc-500">
                 <span className="text-xs">{t(config.dateFilter.label)}</span>
@@ -887,6 +947,8 @@ export function ResourceScreen({
                         >
                           {t(String(row[c.field]))}
                         </Badge>
+                      ) : c.format === "unitCost" && typeof row[c.field] === "number" ? (
+                        fmtUnitCost(row[c.field])
                       ) : (
                         cellValue(row[c.field], t)
                       )}
@@ -983,38 +1045,84 @@ export function ResourceScreen({
           ) : (
             <div className="space-y-4">
               <div className="grid gap-x-5 gap-y-4 sm:grid-cols-2">
-                {config.form.filter(spec => spec.dependsOn ? spec.dependsOn(draft) : true).map((spec) => (
-                  <label
-                    key={spec.field}
-                    className={
-                      "block" +
-                      (spec.type === "check" || spec.type === "tags"
-                        ? " sm:col-span-2"
-                        : "")
-                    }
-                  >
-                    <span className="mb-1.5 block text-sm font-medium text-zinc-600">
-                      {t(spec.label)}
-                      {spec.required && <span className="text-rose-500"> *</span>}
-                    </span>
-                    <FieldInput
-                      spec={spec}
-                      value={draft[spec.field]}
-                      onChange={(v) =>
-                        setDraft((d) => ({ ...d, [spec.field]: v }))
+                {config.form.filter(spec => spec.dependsOn ? spec.dependsOn(draft) : true).map((spec) => {
+                  const node = spec.type === "choice_groups" ? (
+                    // a row of ticks, not one input: no <label> around it, or a click on any pill would hit the first
+                    <div className="block sm:col-span-2">
+                      <span className="mb-1.5 block text-sm font-medium text-zinc-600">{t(spec.label)}</span>
+                      <ChoiceGroupsField
+                        outlet={typeof draft.outlet === "string" ? draft.outlet : undefined}
+                        value={draft[spec.field]}
+                        onChange={(rows) => setDraft((d) => ({ ...d, [spec.field]: rows }))}
+                      />
+                      {spec.hint && (
+                        <span className="mt-1 block text-xs leading-relaxed text-zinc-400">{t(spec.hint)}</span>
+                      )}
+                    </div>
+                  ) : spec.type === "switch" ? (
+                    <div className="block">
+                      <div className="flex items-center justify-between gap-4 border-y border-zinc-100 py-3">
+                        <span className="text-sm text-zinc-800">{t(spec.label)}</span>
+                        <FieldInput
+                          spec={spec}
+                          value={draft[spec.field]}
+                          onChange={(v) => setDraft((d) => ({ ...d, [spec.field]: v }))}
+                          linkOptions={linkOptions}
+                          masterOptions={masterOptions}
+                          t={t}
+                          canBackdate={canBackdate}
+                        />
+                      </div>
+                      {spec.hint && (
+                        <span className="mt-1 block text-xs leading-relaxed text-zinc-400">
+                          {t(spec.hint)}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    // a field of several inputs cannot sit inside one <label>
+                    <FieldWrap
+                      as={spec.type === "recipe" ? "div" : "label"}
+                      className={
+                        "block" +
+                        (spec.type === "check" || spec.type === "tags" || spec.type === "recipe"
+                          ? " sm:col-span-2"
+                          : "")
                       }
-                      linkOptions={linkOptions}
-                      masterOptions={masterOptions}
-                      t={t}
-                      canBackdate={canBackdate}
-                    />
-                    {spec.hint && spec.type !== "image" && (
-                      <span className="mt-1 block text-xs leading-relaxed text-zinc-400">
-                        {t(spec.hint)}
+                    >
+                      <span className="mb-1.5 block text-sm font-medium text-zinc-600">
+                        {t(spec.label)}
+                        {spec.required && <span className="text-rose-500"> *</span>}
                       </span>
-                    )}
-                  </label>
-                ))}
+                      <FieldInput
+                        spec={spec}
+                        value={draft[spec.field]}
+                        onChange={(v) =>
+                          setDraft((d) => ({ ...d, [spec.field]: v }))
+                        }
+                        linkOptions={linkOptions}
+                        masterOptions={masterOptions}
+                        t={t}
+                        canBackdate={canBackdate}
+                        locked={isLocked(spec, loaded)}
+                        draft={draft}
+                        recordName={editing === "new" ? undefined : String(editing.name)}
+                      />
+                      {spec.hint && spec.type !== "image" && (
+                        <span className="mt-1 block text-xs leading-relaxed text-zinc-400">
+                          {t(spec.hint)}
+                        </span>
+                      )}
+                    </FieldWrap>
+                  )
+                  return spec.ownRow ? (
+                    <div key={spec.field} className="sm:col-span-2">
+                      <div className="sm:w-[calc(50%-0.625rem)]">{node}</div>
+                    </div>
+                  ) : (
+                    <Fragment key={spec.field}>{node}</Fragment>
+                  )
+                })}
               </div>
               {editing !== "new" && config.extra && (
                 <Suspense fallback={null}>

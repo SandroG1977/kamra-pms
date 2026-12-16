@@ -25,7 +25,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt
 
-from kamra.authz import act_as, require_roles
+from kamra.authz import act_as, require_perm
 from kamra.install import AGENT_EMAIL
 
 POS_INTEGRATOR = "POS Integrator"
@@ -51,7 +51,7 @@ def _resolve_room(property: str, room: str) -> str | None:
 
 
 @frappe.whitelist()
-@require_roles(*ROLES)
+@require_perm("Folio", "post_from_pos")
 def pos_room_lookup(property: str, room: str | None = None,
                     last_name: str | None = None) -> list:
 	"""In-house stays matching a room number and/or the guest's last name.
@@ -100,7 +100,7 @@ def _result(rec, duplicate: bool) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles(*ROLES)
+@require_perm("Folio", "post_from_pos")
 def pos_post_room_charge(property: str, ticket_id: str, amount: float,
                          description: str, room: str | None = None,
                          reservation: str | None = None,
@@ -175,8 +175,10 @@ def pos_post_room_charge(property: str, ticket_id: str, amount: float,
 	from kamra.api import post_stay_charge
 	text = f"{description} (POS {ticket_id})"[:140]
 	with act_as(AGENT_EMAIL):
+		# the outside POS sends its own final amounts, service charge included
 		out = post_stay_charge(reservation, charge_type, text, amount,
-		                       gst_rate=flt(tax_rate), is_alcohol=is_alcohol)
+		                       gst_rate=flt(tax_rate), is_alcohol=is_alcohol,
+		                       levy=None)
 	rec.db_set({"folio": out.get("folio"), "balance_after": flt(out.get("balance"))},
 	           update_modified=False)
 

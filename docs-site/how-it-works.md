@@ -50,7 +50,7 @@ flowchart TB
   end
 
   subgraph gate [One write path]
-    WL["kamra.*.fn<br/>@whitelist + @require_roles"]
+    WL["kamra.*.fn<br/>@whitelist + @require_perm"]
   end
 
   subgraph core [Deterministic core]
@@ -188,6 +188,9 @@ Hard rules enforced in code:
   waive is logged.
 - **Cashier** - open session; optional PIN for humans; agents skip PIN
   but stay on the activity log.
+- **Built-in engines** recommend rooms, prices and come-back messages, and
+  act only as far as each property's mode allows, through these same
+  checks. See [Built-in engines](./agent-engines).
 - **Localization pack** picks tax split, currency words and invoice
   labels. India GST slabs are per night from the tariff.
 
@@ -196,10 +199,14 @@ Hard rules enforced in code:
 Roles (examples): Front Desk, Revenue Manager, Finance, Housekeeping,
 Hotel Admin, System Manager, Kamra Agent, Night Auditor, F&B Manager.
 
-Gates live on the endpoint (`@require_roles` / `_kamra_roles`), not only
-on DocPerms. Multi-property installs use Property User Permissions plus
-Kamra hooks so a restricted user cannot read or overwrite another
-property's reservations, folios or guest PII through Desk or REST.
+Every endpoint checks a Frappe permission on the record it touches
+(`@require_perm("Reservation", "check_in_out")`): a permission type that
+ships in the doctype's DocPerm, so a hotel changes who may do what in Role
+Permission Manager and creates its own roles in Desk. MCP and the in-app
+agent filter their tools with the same check. Multi-property installs use
+Property User Permissions plus Kamra hooks so a restricted user cannot
+read or overwrite another property's reservations, folios or guest PII
+through Desk or REST. See [Roles and access](/roles-and-access).
 
 ## How AI fits in
 

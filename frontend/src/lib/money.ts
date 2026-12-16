@@ -25,6 +25,8 @@ interface Locale {
   instant_payment_modes: string[]
   /** What an outlet bill settles with: Cash, Card and the instant modes. */
   outlet_payment_modes: string[]
+  /** The property's own ways to pay; the server posts them as Other (#814). */
+  other_payment_methods?: string[]
   default_nationality: string
   /** Under this age an occupant is a minor: name and age only. */
   adult_age: number
@@ -40,6 +42,8 @@ interface Locale {
   fnb_charge_words?: string[]
   /** Off for a dry property: alcohol fields and labels are hidden. */
   sells_alcohol?: boolean
+  /** the levy's name where staff choose it on an extra */
+  levy_choice?: string | null
 }
 
 export interface Integrations {
@@ -144,9 +148,11 @@ export function moneyDigits(currency = cache.currency) {
   return 2
 }
 /** An amount with the currency's normal decimals, always the same count
- *  (2,27,255.40, never 2,27,255.4), so a column of figures lines up. */
-export const fmtAmount = (n: unknown) => {
-  const d = moneyDigits()
+ *  (2,27,255.40, never 2,27,255.4), so a column of figures lines up. Pass the
+ *  currency code of an amount that is not in the property's own currency (a stay
+ *  at another property on a trip): its decimals are used, not the property's. */
+export const fmtAmount = (n: unknown, currency?: string | null) => {
+  const d = moneyDigits(currency || undefined)
   return Number(n ?? 0).toLocaleString(cache.locale, { minimumFractionDigits: d, maximumFractionDigits: d })
 }
 /** fmtAmount with the currency symbol in front. */

@@ -52,11 +52,12 @@ const inputCls =
 type Tab = "board" | "menu" | "billing"
 
 export default function Laundry() {
-  const { t } = useT()
-  const { roles } = useAuth()
+  const { t, tn } = useT()
+  const { allowed } = useAuth()
   const property = getCurrentProperty()
-  const canOperate = roles.some((r) => OPERATOR_ROLES.includes(r))
-  const canEditRates = roles.some((r) => RATE_EDIT_ROLES.includes(r))
+  const canOperate = allowed("Laundry Order", "handle_laundry", OPERATOR_ROLES)
+  const canEditRates = allowed("Laundry Order", "price_laundry", RATE_EDIT_ROLES)
+  const canDeleteRates = allowed("Laundry Order", "delete_rates", ["Finance", "Hotel Admin", "System Manager", "Administrator"])
 
   const { board, rates, error, busy, act, reload } = useLaundryBoard(property)
   const [rooms, setRooms] = useState<Room[]>([])
@@ -449,6 +450,7 @@ export default function Laundry() {
           rates={rates}
           property={property}
           canEdit={canEditRates}
+          canDelete={canDeleteRates}
           onChanged={reload}
         />
       )}
@@ -540,9 +542,7 @@ export default function Laundry() {
               }
               onClick={submitCollect}
             >
-              {t("Collect {n} piece{s} · {total}", {
-                n: countPieces,
-                s: countPieces === 1 ? "" : "s",
+              {tn(countPieces, "Collect {n} piece · {total}", "Collect {n} pieces · {total}", {
                 total: `${cur()}${inr(countTotal)}`,
               })}
             </Button>
@@ -879,11 +879,13 @@ function PriceMenu({
   rates,
   property,
   canEdit,
+  canDelete,
   onChanged,
 }: {
   rates: Rate[]
   property: string
   canEdit: boolean
+  canDelete: boolean
   onChanged: () => void
 }) {
   const { t } = useT()
@@ -1030,17 +1032,19 @@ function PriceMenu({
                       >
                         {t("Edit")}
                       </button>
-                      <button
-                        className="ml-2 text-xs text-zinc-400 hover:text-rose-600"
-                        onClick={async () => {
-                          await call("kamra.laundry.delete_laundry_rate", {
-                            name: r.name,
-                          })
-                          onChanged()
-                        }}
-                      >
-                        {t("Delete")}
-                      </button>
+                      {canDelete && (
+                        <button
+                          className="ml-2 text-xs text-zinc-400 hover:text-rose-600"
+                          onClick={async () => {
+                            await call("kamra.laundry.delete_laundry_rate", {
+                              name: r.name,
+                            })
+                            onChanged()
+                          }}
+                        >
+                          {t("Delete")}
+                        </button>
+                      )}
                     </td>
                   )}
                 </tr>
@@ -1073,7 +1077,7 @@ function Billing({
   recent: LaundryOrder[]
   property: string
 }) {
-  const { t } = useT()
+  const { t, tn } = useT()
   const delivered = recent.filter((o) => o.status === "Delivered")
   const daySum = delivered.reduce((s, o) => s + (o.total || 0), 0)
   const [rev, setRev] = useState<Revenue | null>(null)
@@ -1100,10 +1104,7 @@ function Billing({
             </div>
             {rev.non_billable_orders > 0 && (
               <p className="mt-2 text-xs text-zinc-400">
-                {t("+{n} house / complimentary order{s} (not billed)", {
-                  n: rev.non_billable_orders,
-                  s: rev.non_billable_orders === 1 ? "" : "s",
-                })}
+                {tn(rev.non_billable_orders, "+{n} house / complimentary order (not billed)", "+{n} house / complimentary orders (not billed)")}
               </p>
             )}
             {rev.by_service.length > 0 && (

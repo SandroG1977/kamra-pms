@@ -30,7 +30,7 @@
    "fieldname": "category",
    "fieldtype": "Select",
    "label": "Category",
-   "options": "Void\nAdjust\nRate Change\nRefund\nPaid Out\nNC\nPayment Reversal",
+   "options": "Void\nAdjust\nRate Change\nRefund\nPaid Out\nNC\nPayment Reversal\nPOS Refund",
    "reqd": 1,
    "in_list_view": 1
   },
@@ -49,7 +49,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-11-12 10:00:00.000000",
+ "modified": "2026-12-15 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Kamra",
  "name": "Reason Code",
@@ -65,7 +65,8 @@
    "print": 1,
    "report": 1,
    "share": 1,
-   "email": 1
+   "email": 1,
+   "view_codes": 1
   },
   {
    "role": "Hotel Admin",
@@ -77,7 +78,8 @@
    "print": 1,
    "report": 1,
    "share": 1,
-   "email": 1
+   "email": 1,
+   "view_codes": 1
   },
   {
    "role": "Finance",
@@ -87,25 +89,29 @@
    "export": 1,
    "print": 1,
    "report": 1,
-   "email": 1
+   "email": 1,
+   "view_codes": 1
   },
   {
    "role": "Front Desk",
    "read": 1,
-   "write": 1,
-   "create": 1,
    "print": 1,
    "report": 1,
-   "email": 1
+   "email": 1,
+   "view_codes": 1
   },
   {
    "role": "Kamra Agent",
    "read": 1,
-   "write": 1,
-   "create": 1,
    "print": 1,
    "report": 1,
-   "email": 1
+   "email": 1,
+   "view_codes": 1
+  },
+  {
+   "role": "F&B Manager",
+   "select": 1,
+   "view_codes": 1
   }
  ],
  "sort_field": "modified",

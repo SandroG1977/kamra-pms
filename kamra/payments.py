@@ -9,7 +9,7 @@ speaks a gateway's API itself.
 import frappe
 from frappe.utils import nowdate
 
-from kamra.authz import require_roles
+from kamra.authz import require_perm
 
 
 def _settings(property: str):
@@ -103,6 +103,7 @@ def settle_payment_link(folio_name: str, link_id: str, amount: float) -> bool:
 		                    float(res.advance_paid or 0) + amount)
 		if res.status in ("Pending Payment", "Held"):
 			from kamra.api import _confirm_status
+			res.reload()  # the set_value above changed its modified stamp: saving the old copy is refused
 			_confirm_status(res)
 	from kamra.savings import log_action
 	log_action("payment_received", "Folio", folio.name, folio.property,
@@ -150,7 +151,7 @@ def cashfree_webhook():
 
 
 @frappe.whitelist()
-@require_roles("Hotel Admin", "Finance")
+@require_perm("Folio", "audit_voids")
 def gateway_info(property: str, gateway: str = "") -> dict:
 	"""What the Payments settings card shows beside the keys: where the
 	gateway reports payments, and where to open an account."""

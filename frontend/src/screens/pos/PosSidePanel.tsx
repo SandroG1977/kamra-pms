@@ -17,11 +17,17 @@ import { serverError } from "../../lib/resource"
 import { cur, locale, moneyLocale, fmtAmount } from "../../lib/money"
 import { useT, t as translate, uiDateLocale } from "../../lib/i18n"
 import { cn } from "../../lib/utils"
+import { downloadCsv } from "../../lib/csv"
 import { Button } from "../../components/ui/button"
 import { billHtml, printThermal, type BillData } from "../../lib/thermal"
+import { refundBadge, refundSlipHtml } from "../../lib/refunds"
+import RefundDialog from "./RefundDialog"
+import VoidApproval, { type VoidArgs } from "./VoidApproval"
+import { useCashierAuth } from "../../lib/cashierAuth"
+import WaitingBadge from "./WaitingBadge"
 
 
-export type ListState = "open" | "sent" | "paid" | "room" | "nc" | "closed" | "cancelled"
+export type ListState = "open" | "sent" | "paid" | "room" | "company" | "nc" | "closed" | "cancelled"
 
 interface ListRow {
   name: string
@@ -44,6 +50,8 @@ interface ListRow {
   cancel_reason: string | null
   served_by?: string | null
   cashier?: string | null
+  refunded?: number
+  paid_amount?: number
 }
 interface ListOut {
   from: string
@@ -68,6 +76,9 @@ interface ViewItem {
 }
 interface ViewDetail {
   name: string
+  outlet: string
+  can_approve: number
+  company_bill?: { company_name: string; invoice_number: string | null; tax_id: string | null } | null
   state: ListState
   status: string
   creation: string
@@ -83,6 +94,9 @@ interface ViewDetail {
   discount_amount: number
   subtotal: number
   order_total: number
+  levy_label?: string | null
+  levy_percent?: number | null
+  levy_amount?: number | null
   cancel_reason: string | null
   cancelled_by: string | null
   cancelled_at: string | null
@@ -90,6 +104,20 @@ interface ViewDetail {
   served_by?: string | null
   cashier?: string | null
   items: ViewItem[]
+  paid_amount: number
+  refunded_amount: number
+  refunds: RefundRow[]
+}
+interface RefundRow {
+  name: string
+  amount: number
+  mode: string
+  reason: string
+  note: string | null
+  approved_by_name: string
+  refunded_by_name: string
+  creation: string
+  lines: { item_name: string; qty: number; amount: number }[]
 }
 
 export interface GuestPanelData {
@@ -137,11 +165,12 @@ const BADGE: Record<ListState, string> = {
   sent: "bg-sky-100 text-sky-900",
   paid: "bg-emerald-100 text-emerald-800",
   room: "bg-violet-100 text-violet-800",
+  company: "bg-indigo-100 text-indigo-800",
   nc: "bg-amber-50 text-amber-700 ring-1 ring-amber-200",
   closed: "bg-zinc-100 text-zinc-600",
   cancelled: "bg-rose-100 text-rose-700",
 }
-export const STATES: ListState[] = ["open", "sent", "paid", "room", "nc", "cancelled", "closed"]
+export const STATES: ListState[] = ["open", "sent", "paid", "room", "company", "nc", "cancelled", "closed"]
 
 /** yyyy-mm-dd for the device's own day */
 export function localDay(d = new Date()) {
@@ -163,6 +192,7 @@ export function useStateLabel() {
     sent: t("In kitchen"),
     paid: t("Paid"),
     room: t("Posted to room"),
+    company: t("Billed to company"),
     nc: t("Complimentary"),
     closed: t("Closed"),
     cancelled: t("Cancelled"),
@@ -178,9 +208,23 @@ export function StateBadge({ state, className }: { state: ListState; className?:
   )
 }
 
+export function RefundBadge({ paid, refunded }: { paid?: number; refunded?: number }) {
+  const { t } = useT()
+  const how = refundBadge(Number(paid ?? 0), Number(refunded ?? 0))
+  if (!how) return null
+  return (
+    <span className="rounded-full bg-orange-100 px-1.5 py-0.5 text-[10px] font-semibold text-orange-800">
+      {how === "full" ? t("Refunded") : t("Partly refunded")}
+    </span>
+  )
+}
+
 export default function PosSidePanel({
   outlet, tab, onTab, onClose, refreshKey, order, draft, onDraftGuest, onOpenBill, onGuestChanged, onHistory,
+  waitingOn,
 }: {
+  /** items waiting on this till for a bill */
+  waitingOn: (order: string) => number
   outlet: string
   tab: "orders" | "guest"
   onTab: (t: "orders" | "guest") => void
@@ -240,7 +284,8 @@ export default function PosSidePanel({
           wide ? "flex flex-col overflow-hidden p-4 sm:p-5" : "overflow-y-auto p-4",
         )}>
           {tab === "orders"
-            ? <OrdersTab outlet={outlet} refreshKey={refreshKey} onOpenBill={onOpenBill} onHistory={onHistory} />
+            ? <OrdersTab outlet={outlet} refreshKey={refreshKey} onOpenBill={onOpenBill} onHistory={onHistory}
+                waitingOn={waitingOn} />
             : <GuestTab outlet={outlet} order={order} draft={draft} refreshKey={refreshKey}
                 onDraftGuest={onDraftGuest} onChanged={onGuestChanged} />}
         </div>
@@ -288,16 +333,13 @@ function downloadBlob(filename: string, mime: string, body: string) {
   URL.revokeObjectURL(a.href)
 }
 
-function escCsv(v: string) {
-  return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v
-}
-
 function escXml(v: string) {
   return v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 }
 
-function OrdersTab({ outlet, refreshKey, onOpenBill, onHistory }: {
+function OrdersTab({ outlet, refreshKey, onOpenBill, onHistory, waitingOn }: {
   outlet: string; refreshKey: number; onOpenBill: (name: string) => void; onHistory?: () => void
+  waitingOn: (order: string) => number
 }) {
   const { t } = useT()
   const label = useStateLabel()
@@ -337,11 +379,7 @@ function OrdersTab({ outlet, refreshKey, onOpenBill, onHistory }: {
   const stamp = singleDay ? from : `${from}_to_${to}`
 
   function doExportCsv() {
-    const lines = [
-      EXPORT_COLS.join(","),
-      ...exportRows(rows, label).map((cells) => cells.map(escCsv).join(",")),
-    ]
-    downloadBlob(`pos-orders-${stamp}.csv`, "text/csv;charset=utf-8", "\ufeff" + lines.join("\n") + "\n")
+    downloadCsv(`pos-orders-${stamp}.csv`, [...EXPORT_COLS], exportRows(rows, label))
   }
 
   function doExportExcel() {
@@ -445,6 +483,8 @@ function OrdersTab({ outlet, refreshKey, onOpenBill, onHistory }: {
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500">
                     <StateBadge state={r.state} />
+                    <RefundBadge paid={r.paid_amount} refunded={r.refunded} />
+                    <WaitingBadge n={waitingOn(r.name)} />
                     <span className="tabular-nums">{shortDay(dayOf(r.time))} {hhmm(r.time)}</span>
                     {r.kot_no ? <span>· {t("KOT {n}", { n: r.kot_no })}</span> : null}
                     {r.served_by ? <span>· {r.served_by}</span> : null}
@@ -483,7 +523,9 @@ function OrdersTab({ outlet, refreshKey, onOpenBill, onHistory }: {
                       {!!r.carried && <span className="ms-1 text-[10px] font-semibold text-rose-600">{t("carried")}</span>}
                     </td>
                     <td className="px-3 py-2.5">
-                      <div className="font-semibold text-zinc-800">{translate(r.label)}</div>
+                      <div className="flex items-center gap-1.5 font-semibold text-zinc-800">
+                        {translate(r.label)}<WaitingBadge n={waitingOn(r.name)} />
+                      </div>
                       <div className="text-[11px] text-zinc-400">
                         {r.name}{r.kot_no ? translate(" · KOT {v0}", { v0: String(r.kot_no) }) : ""}
                       </div>
@@ -529,7 +571,20 @@ export function OrderView({ name, onBack, onOpenBill }: {
       .then(setD).catch((e) => setErr(serverError(e)))
   }, [name])
   const [changing, setChanging] = useState(false)
+  const [refunding, setRefunding] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
   const [busy, setBusy] = useState(false)
+  const { ensureUnlocked } = useCashierAuth()
+  /** a company bill comes off the company's account with a credit note */
+  async function cancelCompanyBill(a: VoidArgs) {
+    setBusy(true)
+    try {
+      await ensureUnlocked()
+      await call("kamra.pos.cancel_order", { order: name, ...a })
+      setD(await call<ViewDetail>("kamra.pos.order_detail", { order: name }))
+      setCancelling(false); setErr(null)
+    } catch (e) { setErr(serverError(e)) } finally { setBusy(false) }
+  }
   async function changeMode(mode: string) {
     setBusy(true)
     try {
@@ -537,6 +592,24 @@ export function OrderView({ name, onBack, onOpenBill }: {
       setD(await call<ViewDetail>("kamra.pos.order_detail", { order: name }))
       setChanging(false); setErr(null)
     } catch (e) { setErr(serverError(e)) } finally { setBusy(false) }
+  }
+  const reload = () => call<ViewDetail>("kamra.pos.order_detail", { order: name })
+    .then(setD).catch((e) => setErr(serverError(e)))
+  async function printSlip(r: RefundRow) {
+    try {
+      const bill = await call<BillData>("kamra.pos.bill_data", { order: name })
+      printThermal(`Refund ${name}`, refundSlipHtml({
+        title: t("Refund"), outlet: bill.outlet_name, bill: name,
+        when: `${shortDay(dayOf(r.creation))} ${hhmm(r.creation)}`, total: `${cur()}${money(r.amount)}`,
+        lines: r.lines.map((x) => ({ name: x.item_name, qty: x.qty, amount: money(x.amount) })),
+        rows: [
+          [t("Money back as"), translate(r.mode)],
+          [t("Reason"), `${translate(r.reason)}${r.note ? `: ${r.note}` : ""}`],
+          [t("Approved by"), r.approved_by_name], [t("Refunded by"), r.refunded_by_name],
+        ],
+        sign: t("Received by"),
+      }))
+    } catch (e) { setErr(serverError(e)) }
   }
   async function printBill() {
     try {
@@ -570,7 +643,10 @@ export function OrderView({ name, onBack, onOpenBill }: {
                 </p>
               )}
             </div>
-            <StateBadge state={d.state} />
+            <div className="flex flex-wrap items-center justify-end gap-1">
+              <StateBadge state={d.state} />
+              <RefundBadge paid={d.paid_amount} refunded={d.refunded_amount} />
+            </div>
           </div>
           <ul className="divide-y divide-zinc-100 text-sm">
             {d.items.map((it) => (
@@ -588,6 +664,11 @@ export function OrderView({ name, onBack, onOpenBill }: {
                       .filter(Boolean).join(" · ")}
                   </p>
                 )}
+                {!it.voided && it.void_reason && (
+                  <p className="text-[11px] text-amber-700">
+                    {t("Void waiting for approval")}: {it.void_reason}
+                  </p>
+                )}
                 {!!it.voided && (
                   <p className="text-[11px] text-rose-700">
                     {it.kot_status !== "New" ? t("Voided after the kitchen had it") : t("Voided")}
@@ -602,6 +683,9 @@ export function OrderView({ name, onBack, onOpenBill }: {
             {d.discount_amount > 0 && (
               <div className="flex justify-between text-zinc-500"><span>{t("Discount")}</span><span className="tabular-nums">-{cur()}{money(d.discount_amount)}</span></div>
             )}
+            {Number(d.levy_amount) > 0 && (
+              <div className="flex justify-between text-zinc-500"><span>{d.levy_label || t("Service charge")} {d.levy_percent}%</span><span className="tabular-nums">{cur()}{money(d.levy_amount)}</span></div>
+            )}
             <div className="flex justify-between font-semibold"><span>{t("Total before tax")}</span><span className="tabular-nums">{cur()}{money(d.order_total)}</span></div>
             {d.state === "paid" && (
               <div className="space-y-1.5">
@@ -614,14 +698,21 @@ export function OrderView({ name, onBack, onOpenBill }: {
                     ))}
                     <Button variant="ghost" className="h-9" onClick={() => setChanging(false)}>{t("Back")}</Button>
                   </div>
-                ) : (
+                ) : d.refunded_amount > 0 ? null : (
                   <button className="text-xs font-semibold text-brand-700 hover:underline" onClick={() => setChanging(true)}>
                     {t("Wrong payment mode? Change it")}
                   </button>
                 )}
               </div>
             )}
-            {d.state === "room" && <p className="text-xs text-violet-700">{t("Posted to the room folio")}</p>}
+            {d.company_bill && (
+              <p className="text-xs text-indigo-700">
+                {t("Billed to {company}", { company: d.company_bill.company_name })}
+                {d.company_bill.invoice_number ? ` · ${t("Invoice {n}", { n: d.company_bill.invoice_number })}` : ""}
+                {d.state === "cancelled" ? ` · ${t("Credited back to the company")}` : ""}
+              </p>
+            )}
+            {d.state === "room" && <p className="text-xs text-violet-700">{t("Posted to the room folio")} · {t("Correct this on the room's bill at the desk.")}</p>}
             {d.state === "nc" && <p className="text-xs text-amber-700">{t("Complimentary, authorized by {who}", { who: d.nc_authorized_by || "" })}</p>}
           </div>
           {d.state === "cancelled" && (
@@ -631,7 +722,32 @@ export function OrderView({ name, onBack, onOpenBill }: {
               {d.cancelled_by && <p>{t("by {name}", { name: d.cancelled_by })}{d.cancel_approved_by ? ` · ${t("approved by {name}", { name: d.cancel_approved_by })}` : ""}</p>}
             </div>
           )}
+          {(d.refunds ?? []).length > 0 && (
+            <div className="space-y-2 rounded-lg border border-orange-200 bg-orange-50/60 p-2 text-xs text-zinc-700">
+              {d.refunds.map((r) => (
+                <div key={r.name} className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="font-semibold">
+                      {t("Refunded {amount} by {mode}", { amount: `${cur()}${money(r.amount)}`, mode: translate(r.mode) })}
+                      {` · ${translate(r.reason)}`}{r.note ? `: ${r.note}` : ""}
+                    </p>
+                    <p className="text-zinc-500">
+                      {shortDay(dayOf(r.creation))} {hhmm(r.creation)} · {t("by {name}", { name: r.refunded_by_name })} · {t("approved by {name}", { name: r.approved_by_name })}
+                    </p>
+                    {r.lines.length > 0 && <p className="text-zinc-500">{r.lines.map((x) => `${x.qty}× ${x.item_name}`).join(", ")}</p>}
+                  </div>
+                  <Button variant="outline" className="h-8 px-2 text-xs" onClick={() => printSlip(r)}>{t("Print slip")}</Button>
+                </div>
+              ))}
+            </div>
+          )}
           <div className="flex flex-wrap gap-2">
+            {d.state === "paid" && d.refunded_amount < d.paid_amount && (
+              <Button variant="outline" className="h-10" onClick={() => setRefunding(true)}>{t("Refund")}</Button>
+            )}
+            {d.state === "company" && !cancelling && (
+              <Button variant="outline" className="h-10 text-rose-700" onClick={() => setCancelling(true)}>{t("Cancel bill")}</Button>
+            )}
             {(d.state === "open" || d.state === "sent") && (
               <Button className="h-10" onClick={() => onOpenBill(d.name)}>{t("Open on the till")}</Button>
             )}
@@ -642,6 +758,19 @@ export function OrderView({ name, onBack, onOpenBill }: {
             )}
           </div>
         </div>
+      )}
+      {cancelling && d && (
+        <VoidApproval outlet={d.outlet} busy={busy}
+          title={t("Cancel this bill")}
+          kitchenCount={0}
+          canApprove={!!d.can_approve}
+          approvalNote={t("A credit note takes this bill off the company's account. A supervisor approves.")}
+          confirmLabel={t("Cancel bill")}
+          onConfirm={(a) => void cancelCompanyBill(a)} onClose={() => setCancelling(false)} />
+      )}
+      {refunding && (
+        <RefundDialog order={name} onClose={() => setRefunding(false)}
+          onDone={() => { setRefunding(false); void reload() }} />
       )}
     </div>
   )

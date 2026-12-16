@@ -6,11 +6,15 @@ import { call } from "../lib/api"
 import { Button } from "../components/ui/button"
 import { SignaturePad } from "../components/SignaturePad"
 import { IdDocumentField } from "../components/IdDocumentField"
+import NationalityList from "../components/NationalityList"
+import { normalizeNationality } from "../lib/nationalities"
 import { GuestLaundryCard } from "./laundry/GuestLaundryCard"
+import { GuestSelfServiceCard } from "./GuestSelfServiceCard"
 import { adoptUiLocale } from "../lib/money"
 import { useT, t as translate } from "../lib/i18n"
 import { adoptGuestLanguage } from "../lib/dir"
 import { LanguageSwitcher } from "../components/LanguageSwitcher"
+import { GuestOrderCard } from "./GuestOrderCard"
 
 
 /** Downscale a picked/captured photo so the upload stays small (max edge
@@ -147,7 +151,7 @@ interface Companion {
 
 export default function PublicCheckin() {
   const { token } = useParams()
-  const { t } = useT()
+  const { t, tn } = useT()
   // a guest's phone speaks their language: follow it until they choose
   useEffect(() => adoptGuestLanguage(), [])
   const [info, setInfo] = useState<Info | null>(null)
@@ -199,7 +203,8 @@ export default function PublicCheckin() {
     setError(null)
     try {
       await call("kamra.public_api.precheckin_submit", {
-        token, ...form, signature, consent: consent ? 1 : 0,
+        token, ...form, nationality: normalizeNationality(form.nationality),
+        signature, consent: consent ? 1 : 0,
         address_image: addrImage || "",
         occupants: JSON.stringify(
           others.filter((o) => o.full_name.trim()).map((o) => ({
@@ -254,8 +259,8 @@ export default function PublicCheckin() {
           <p className="mt-1 flex items-center gap-2 text-zinc-500">
             <CalendarDays className="size-4" aria-hidden />
             <span dir="ltr">{stay.check_in_date} → {stay.check_out_date}</span> ·{" "}
-            {t("{n} night{s}", { n: stay.nights, s: stay.nights === 1 ? "" : "s" })} ·{" "}
-            {t("{n} adult{s}", { n: stay.adults, s: stay.adults === 1 ? "" : "s" })}
+            {tn(stay.nights, "{n} night", "{n} nights")} ·{" "}
+            {tn(stay.adults, "{n} adult", "{n} adults")}
             {stay.children ? ` + ${t("{n} child", { n: stay.children })}` : ""}
           </p>
           <p className="mt-1 flex items-center gap-2 text-zinc-500">
@@ -266,7 +271,9 @@ export default function PublicCheckin() {
 
         {/* self-hides unless the reservation is actually Checked In - 
             stay.status here is the pre-check-in status, not the stay status */}
+        {token && <GuestSelfServiceCard token={token} />}
         {token && <GuestLaundryCard token={token} />}
+        {token && <GuestOrderCard token={token} />}
 
         {done ? (
           <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-5 text-emerald-800">
@@ -334,8 +341,11 @@ export default function PublicCheckin() {
               </label>
               <label className="block">
                 <span className="mb-1.5 block text-sm font-medium text-zinc-600">{t("Nationality")}</span>
-                <input className={inputCls} value={form.nationality}
-                  onChange={(e) => setForm({ ...form, nationality: e.target.value })} />
+                <input className={inputCls} value={form.nationality} list="guest-nationalities"
+                  autoComplete="off" onFocus={(e) => e.target.select()}
+                  onChange={(e) => setForm({ ...form, nationality: e.target.value })}
+                  onBlur={(e) => setForm((f) => ({ ...f, nationality: normalizeNationality(e.target.value) }))} />
+                <NationalityList id="guest-nationalities" />
               </label>
             </div>
             <label className="block">

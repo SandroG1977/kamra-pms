@@ -77,6 +77,7 @@ const SIDEBAR: { text: ReturnType<typeof L>; collapsed?: boolean; items: [Return
       [L("Revenue & rates", "Ingresos y tarifas", "الإيرادات والأسعار"), "revenue"],
       [L("Booking engine", "Motor de reservas", "محرك الحجز"), "booking-engine"],
       [L("Settings & staff", "Configuración y personal", "الإعدادات والموظفون"), "settings"],
+      [L("Roles and access", "Roles y acceso", "الأدوار والوصول"), "roles-and-access"],
     ],
   },
   {
@@ -87,6 +88,7 @@ const SIDEBAR: { text: ReturnType<typeof L>; collapsed?: boolean; items: [Return
       [L("Write a country pack", "Escribir un country pack", "كتابة حزمة دولة"), "write-a-country-pack"],
       [L("WhatsApp on your number", "WhatsApp en su número", "WhatsApp على رقمك"), "whatsapp"],
       [L("Channel manager (OTA sync)", "Channel manager (sincronización OTA)", "مدير القنوات (مزامنة OTA)"), "channel-manager"],
+      [L("Calendar sync (iCal)", "Sincronizar calendarios (iCal)", "مزامنة التقويم (iCal)"), "ical-sync"],
       [L("Connect your AI (MCP)", "Conecte su IA (MCP)", "اربط الذكاء الاصطناعي (MCP)"), "ai-and-mcp"],
     ],
   },
@@ -113,6 +115,7 @@ const SIDEBAR: { text: ReturnType<typeof L>; collapsed?: boolean; items: [Return
     items: [
       [L("Connect your AI (MCP)", "Conecte su IA (MCP)", "اربط الذكاء الاصطناعي (MCP)"), "ai-and-mcp"],
       [L("MCP tool reference", "Referencia de herramientas MCP", "مرجع أدوات MCP"), "mcp-tools"],
+      [L("Built-in engines", "Motores integrados", "المحركات المدمجة"), "agent-engines"],
       [L("Shortcuts hub", "Accesos directos", "مركز الاختصارات"), "developers"],
       [L("REST API basics", "Conceptos básicos de la API REST", "أساسيات REST API"), "api"],
       [L("REST API reference", "Referencia de la API REST", "مرجع REST API"), "api-reference"],
@@ -125,6 +128,7 @@ const SIDEBAR: { text: ReturnType<typeof L>; collapsed?: boolean; items: [Return
     collapsed: true,
     items: [
       [L("FAQ", "Preguntas frecuentes", "الأسئلة الشائعة"), "faq"],
+      [L("Desk scenarios", "Escenarios de recepción", "سيناريوهات مكتب الاستقبال"), "desk-scenarios"],
       [L("Contributors", "Colaboradores", "المساهمون"), "contributors"],
     ],
   },

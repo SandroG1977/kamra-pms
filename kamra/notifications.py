@@ -195,15 +195,23 @@ def on_folio_update(doc, method=None):
 		       doctype=doc.doctype, name=doc.name, route=route)
 
 
-def _all_prepared(order) -> bool:
-	live = [i for i in order.get("items") or [] if not i.get("voided")]
+def all_prepared(items, closed: bool) -> bool:
+	"""Every dish the kitchen has to make is made. On a closed bill a dish
+	never sent will not be made, so it does not count."""
+	live = [i for i in items or [] if not i.get("voided")
+	        and not (closed and (i.get("kot_status") or "New") == "New")]
 	return bool(live) and all(i.get("kot_status") == "Prepared" for i in live)
 
 
 def on_pos_order_update(doc, method=None):
 	"""The kitchen has finished every dish on the order: tell the floor."""
 	before = doc.get_doc_before_save()
-	if not before or _all_prepared(before) or not _all_prepared(doc):
+	if not before:
+		return
+	# both sides by the bill as it is now, so closing it tells nobody by itself
+	closed = doc.get("status") == "Delivered"
+	if all_prepared(before.get("items"), closed) or \
+			not all_prepared(doc.get("items"), closed):
 		return
 	where = (f"Room {room_no(doc.room)}" if doc.get("room")
 	         else f"Table {doc.table_no}" if doc.get("table_no")
@@ -214,22 +222,31 @@ def on_pos_order_update(doc, method=None):
 
 
 def on_ingredient_ledger_insert(doc, method=None):
+	"""A new ledger line: tell the kitchen if it took today's stock to its
+	minimum. A back-dated line says how much it changed today's figure, which
+	a later stock take may have made nothing."""
+	flags = getattr(doc, "flags", None) or {}
+	low_stock_crossed(
+		doc.property, doc.get("outlet"), doc.get("ingredient"),
+		flags.get("stock_effect", doc.get("qty_change")) or 0,
+		flags.get("on_hand", doc.get("balance_after")) or 0)
+
+
+def low_stock_crossed(property: str, outlet: str, ingredient: str,
+                      change: float, on_hand: float) -> None:
 	"""Stock just fell to or below its minimum (par level). Only the move that
 	crosses the line tells; the sales after it stay quiet."""
-	if (doc.get("qty_change") or 0) >= 0 or not doc.get("outlet"):
+	if change >= 0 or not outlet:
 		return
-	par = frappe.db.get_value("Ingredient Stock", f"{doc.outlet}::{doc.ingredient}", "par_level")
-	if not par:
+	par = frappe.db.get_value("Ingredient Stock", f"{outlet}::{ingredient}", "par_level")
+	if not par or on_hand > par or on_hand - change <= par:
 		return
-	after = doc.balance_after or 0
-	if after > par or after - doc.qty_change <= par:
-		return
-	name, uom = frappe.db.get_value("Ingredient", doc.ingredient,
-	                                ["ingredient_name", "uom"]) or (doc.ingredient, "")
-	left = f"{after:g} {uom or ''}".strip()
-	record(doc.property, "fnb",
-	       f"Low stock - {name or doc.ingredient}: {left} left (minimum {par:g})",
-	       doctype="Ingredient", name=doc.ingredient, route="/inventory")
+	name, uom = frappe.db.get_value("Ingredient", ingredient,
+	                                ["ingredient_name", "uom"]) or (ingredient, "")
+	left = f"{on_hand:g} {uom or ''}".strip()
+	record(property, "fnb",
+	       f"Low stock - {name or ingredient}: {left} left (minimum {par:g})",
+	       doctype="Ingredient", name=ingredient, route="/inventory")
 
 
 # rates: a revenue manager should hear when a price moves

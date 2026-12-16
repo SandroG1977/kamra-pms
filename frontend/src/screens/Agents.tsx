@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useState } from "react"
 import {
   Bot,
+  ClipboardCheck,
   Copy,
   ExternalLink,
   Loader2,
@@ -11,6 +12,7 @@ import {
 import { call, getCurrentProperty } from "../lib/api"
 import { useRealtime } from "../lib/realtime"
 import Assistant from "./Assistant"
+import AgentDecisions from "./AgentDecisions"
 import { Badge } from "../components/ui/badge"
 import { Button } from "../components/ui/button"
 import {
@@ -124,7 +126,11 @@ const statusTone: Record<string, "zinc" | "sky" | "amber" | "rose" | "green"> = 
 export default function Agents() {
   useUILanguage()
   const property = getCurrentProperty()
-  const [panel, setPanel] = useState<"none" | "connect">("none")
+  const [panel, setPanel] = useState<"none" | "connect" | "decisions">("none")
+  const { allowed } = useAuth()
+  const canSeeDecisions = allowed("Agent Decision", "view_decisions", [
+    "Hotel Admin", "Revenue Manager", "Front Desk", "Finance",
+  ])
 
   return (
     <div className="space-y-4">
@@ -144,6 +150,19 @@ export default function Agents() {
             >
               <MessageSquare className="size-4" aria-hidden />{translate("Back to chat")}</button>
           )}
+          {canSeeDecisions && (
+            <button
+              onClick={() => setPanel((p) => (p === "decisions" ? "none" : "decisions"))}
+              title={translate("What Kamra's built-in engines recommend, and how far each may act")}
+              className={
+                "flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-sm " +
+                (panel === "decisions"
+                  ? "border-brand-400 bg-brand-50 text-brand-700"
+                  : "border-zinc-200 text-zinc-500 hover:bg-zinc-50 hover:text-zinc-700")
+              }
+            >
+              <ClipboardCheck className="size-4" aria-hidden />{translate("Recommendations")}</button>
+          )}
           <button
             onClick={() =>
               setPanel((p) => (p === "connect" ? "none" : "connect"))
@@ -161,6 +180,7 @@ export default function Agents() {
       </header>
 
       {panel === "connect" && <ConnectTab property={property} />}
+      {panel === "decisions" && <AgentDecisions property={property} />}
       {panel === "none" && <Assistant />}
     </div>
   )
@@ -214,9 +234,9 @@ export function ActivityTab({ property }: { property: string }) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [kind, setKind] = useState("")
-  const { roles } = useAuth()
+  const { allowed } = useAuth()
   const { t } = useT()
-  const canSeeSignIns = roles.some((r) => SIGN_IN_ROLES.includes(r))
+  const canSeeSignIns = allowed("Agent Action Log", "view_sign_ins", SIGN_IN_ROLES)
   const [page, setPage] = useState(0)
   const [expanded, setExpanded] = useState<string | null>(null)
   const [detail, setDetail] = useState<ActivityDetail | null>(null)

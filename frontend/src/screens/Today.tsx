@@ -12,6 +12,9 @@ import {
   PieChart,
   SlidersHorizontal,
   X,
+  CalendarPlus,
+  CalendarX,
+  UserX,
 } from "lucide-react"
 import { Link, useNavigate, useLocation, useOutletContext } from "react-router-dom"
 import {
@@ -40,7 +43,7 @@ import CheckInDialog from "../components/CheckInDialog"
 import NoShowDialog from "../components/NoShowDialog"
 import BookingRequests from "../components/BookingRequests"
 import { serverError } from "../lib/resource"
-import { cur, moneyLocale } from "../lib/money"
+import { cur, fmtAmount } from "../lib/money"
 import { useT, t as translate, uiDateLocale } from "../lib/i18n"
 import CheckOutDialog from "../components/CheckOutDialog"
 import RoomDrawer, { type RoomTab } from "../components/RoomDrawer"
@@ -72,7 +75,7 @@ const hkTone: Record<RoomRow["housekeeping_status"], string> = {
 }
 
 const inr0 = (n: number) =>
-  Number(n).toLocaleString(moneyLocale(), { maximumFractionDigits: 0 })
+  fmtAmount(n)
 
 /** Group rooms held but not picked up: a lighter step of the brand ramp. */
 const HELD_SHADE = "color-mix(in oklab, var(--color-brand-600) 35%, var(--color-brand-50))"
@@ -242,7 +245,7 @@ function ReservationList(props: {
   selected?: string[]
   onToggle?: (name: string) => void
 }) {
-  const { t } = useT()
+  const { t, tn } = useT()
   if (props.rows.length === 0) {
     return <p className="px-1 py-3 text-sm text-zinc-400">{translate(props.empty)}</p>
   }
@@ -271,9 +274,9 @@ function ReservationList(props: {
               {row.room
                 ? t("Room {n}", { n: row.room.split("-").pop() ?? "" })
                 : t("Unassigned")}{" "}
-              · {t("{n} night{s}", { n: row.nights, s: row.nights === 1 ? "" : "s" })} ·{" "}
-              {t("{n} ad", { n: row.adults })}
-              {row.children ? translate(" + {v0} ch", { v0: String(row.children) }) : ""}
+              · {tn(row.nights, "{n} night", "{n} nights")} ·{" "}
+              {tn(row.adults, "{n} adult", "{n} adults")}
+              {row.children ? " + " + tn(row.children, "{n} child", "{n} children") : ""}
               {row.eta && translate(" · ETA {v0}", { v0: String(row.eta) })}
               {row.booked_by_name && (
                 <span
@@ -468,7 +471,7 @@ function InHouseTable({
   rows: ReservationRow[]
   today?: string
 }) {
-  const { t } = useT()
+  const { t, tn } = useT()
   const navigate = useNavigate()
   if (!rows.length) {
     return (
@@ -559,8 +562,8 @@ function InHouseTable({
                   )}
                 </td>
                 <td className="py-2.5 text-zinc-500">
-                  {t("{n} night{s}", { n: row.nights, s: row.nights === 1 ? "" : "s" })} ·{" "}
-                  {t("{n} adult{s}", { n: row.adults, s: row.adults === 1 ? "" : "s" })}
+                  {tn(row.nights, "{n} night", "{n} nights")} ·{" "}
+                  {tn(row.adults, "{n} adult", "{n} adults")}
                 </td>
                 <td className="py-2.5 pe-1 text-end">
                   <div className="tabular-nums text-zinc-600">
@@ -824,7 +827,7 @@ export default function Today() {
                     {t("Check out")}
                   </button>
                   <button role="menuitem" className={cn(item, "text-zinc-700")}
-                    onClick={() => { setRoomMenu(null); navigate(`/reservations/${stay.name}`) }}>
+                    onClick={() => { setRoomMenu(null); navigate(`/reservations?open=${encodeURIComponent(stay.name)}`) }}>
                     {t("Extend stay")}
                   </button>
                   <button role="menuitem" className={cn(item, "text-zinc-700")} onClick={() => openRoom("billing")}>
@@ -990,6 +993,31 @@ export default function Today() {
           to={"/housekeeping"}
         />
       </div>
+      {kpi?.date && (
+        <div className="grid grid-cols-3 gap-3">
+          <StatCard
+            icon={<CalendarPlus className="size-4" />}
+            label={t("New bookings")}
+            value={Number(kpi.new_bookings ?? 0)}
+            sub={t("booked today")}
+            to={`/reservations?on=creation:${kpi.date}`}
+          />
+          <StatCard
+            icon={<CalendarX className="size-4" />}
+            label={t("Cancellations")}
+            value={Number(kpi.cancellations ?? 0)}
+            sub={t("cancelled today")}
+            to={`/reservations?status=Cancelled&on=cancelled_on:${kpi.date}`}
+          />
+          <StatCard
+            icon={<UserX className="size-4" />}
+            label={t("No-shows")}
+            value={Number(kpi.no_shows ?? 0)}
+            sub={t("due today")}
+            to={`/reservations?status=${encodeURIComponent("No Show")}&from=${kpi.date}&to=${kpi.date}`}
+          />
+        </div>
+      )}
       {kpi && figures && (
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
           {moneyTiles.map((m) => (

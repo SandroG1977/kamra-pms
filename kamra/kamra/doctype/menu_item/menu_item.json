@@ -22,7 +22,10 @@
   "course",
   "allergens",
   "prep_station",
+  "section_modifiers",
+  "modifier_groups",
   "section_recipe",
+  "stock_ingredient",
   "recipe"
  ],
  "fields": [
@@ -119,9 +122,29 @@
    "description": "Which KOT this item prints to. The list is Settings → F&B → Prep stations."
   },
   {
+   "fieldname": "section_modifiers",
+   "fieldtype": "Section Break",
+   "label": "Choices"
+  },
+  {
+   "fieldname": "modifier_groups",
+   "fieldtype": "Table",
+   "label": "Choice groups",
+   "options": "Menu Item Modifier Group",
+   "description": "The groups the captain is asked about when this dish is added: milk, size, extras. Set them from Menu > Choices."
+  },
+  {
    "fieldname": "section_recipe",
    "fieldtype": "Section Break",
    "label": "Recipe"
+  },
+  {
+   "fieldname": "stock_ingredient",
+   "fieldtype": "Link",
+   "label": "Own Stock",
+   "options": "Ingredient",
+   "read_only": 1,
+   "description": "Set when the item tracks its own stock: its recipe is then exactly one of this stock item. Use Track stock in the Recipes window."
   },
   {
    "fieldname": "recipe",
@@ -134,7 +157,7 @@
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-10-30 19:00:00.000000",
+ "modified": "2026-11-26 21:00:00.000000",
  "modified_by": "Administrator",
  "module": "Kamra",
  "name": "Menu Item",
@@ -151,7 +174,10 @@
    "report": 1,
    "role": "System Manager",
    "share": 1,
-   "write": 1
+   "write": 1,
+   "edit_menu": 1,
+   "view_recipes": 1,
+   "view_menu_lists": 1
   },
   {
    "create": 1,
@@ -162,14 +188,19 @@
    "report": 1,
    "role": "Hotel Admin",
    "share": 1,
-   "write": 1
+   "write": 1,
+   "edit_menu": 1,
+   "view_recipes": 1,
+   "view_menu_lists": 1
   },
   {
    "email": 1,
    "print": 1,
    "read": 1,
    "report": 1,
-   "role": "Front Desk"
+   "role": "Front Desk",
+   "view_recipes": 1,
+   "view_menu_lists": 1
   },
   {
    "create": 1,
@@ -178,14 +209,19 @@
    "read": 1,
    "report": 1,
    "role": "Finance",
-   "write": 1
+   "write": 1,
+   "edit_menu": 1,
+   "view_recipes": 1,
+   "view_menu_lists": 1
   },
   {
    "email": 1,
    "print": 1,
    "read": 1,
    "report": 1,
-   "role": "Kamra Agent"
+   "role": "Kamra Agent",
+   "view_recipes": 1,
+   "view_menu_lists": 1
   },
   {
    "create": 1,
@@ -194,7 +230,15 @@
    "read": 1,
    "report": 1,
    "write": 1,
-   "role": "F&B Manager"
+   "role": "F&B Manager",
+   "view_menu_lists": 1,
+   "edit_menu": 1,
+   "view_recipes": 1
+  },
+  {
+   "role": "Night Auditor",
+   "select": 1,
+   "view_menu_lists": 1
   }
  ],
  "row_format": "Dynamic",

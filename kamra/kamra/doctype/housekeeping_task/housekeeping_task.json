@@ -25,7 +25,8 @@
   "completed_on",
   "clean_task",
   "inspection_result",
-  "fail_reason"
+  "fail_reason",
+  "checklist_done"
  ],
  "fields": [
   {
@@ -49,7 +50,7 @@
    "fieldtype": "Select",
    "in_list_view": 1,
    "label": "Task Type",
-   "options": "Checkout Clean\nStayover Clean\nDeep Clean\nInspection\nMaintenance"
+   "options": "Checkout Clean\nStayover Clean\nDeep Clean\nInspection\nMaintenance\nRoom Check"
   },
   {
    "fieldname": "column_break_a",
@@ -154,12 +155,20 @@
    "label": "Why It Failed",
    "read_only": 1,
    "depends_on": "eval:doc.inspection_result=='Failed'"
+  },
+  {
+   "description": "The checklist steps the attendant ticked (JSON list).",
+   "fieldname": "checklist_done",
+   "fieldtype": "Long Text",
+   "hidden": 1,
+   "label": "Checklist ticked",
+   "no_copy": 1
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-23 10:00:00.000000",
+ "modified": "2026-12-14 21:00:00.000000",
  "modified_by": "Administrator",
  "module": "Kamra",
  "name": "Housekeeping Task",
@@ -176,7 +185,9 @@
    "report": 1,
    "role": "System Manager",
    "share": 1,
-   "write": 1
+   "write": 1,
+   "do_housekeeping": 1,
+   "supervise": 1
   },
   {
    "create": 1,
@@ -187,7 +198,9 @@
    "report": 1,
    "role": "Hotel Admin",
    "share": 1,
-   "write": 1
+   "write": 1,
+   "do_housekeeping": 1,
+   "supervise": 1
   },
   {
    "create": 1,
@@ -196,7 +209,9 @@
    "read": 1,
    "report": 1,
    "role": "Front Desk",
-   "write": 1
+   "write": 1,
+   "do_housekeeping": 1,
+   "supervise": 1
   },
   {
    "email": 1,
@@ -204,7 +219,8 @@
    "read": 1,
    "report": 1,
    "role": "Housekeeping",
-   "write": 1
+   "write": 1,
+   "do_housekeeping": 1
   },
   {
    "create": 1,
@@ -213,7 +229,9 @@
    "read": 1,
    "report": 1,
    "role": "Kamra Agent",
-   "write": 1
+   "write": 1,
+   "do_housekeeping": 1,
+   "supervise": 1
   },
   {
    "create": 1,
@@ -222,7 +240,9 @@
    "read": 1,
    "report": 1,
    "role": "Housekeeping Supervisor",
-   "write": 1
+   "write": 1,
+   "do_housekeeping": 1,
+   "supervise": 1
   }
  ],
  "row_format": "Dynamic",

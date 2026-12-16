@@ -31,6 +31,7 @@ from contextlib import contextmanager
 
 import frappe
 from frappe import _
+from frappe.permissions import AUTOMATIC_ROLES
 from frappe.utils import (
 	add_days,
 	cint,
@@ -43,12 +44,8 @@ from frappe.utils import (
 )
 
 from kamra.authz import require_roles
-from kamra.staff import ROLE_NAMES
 
 OWNER_ROLE = "Owner"
-# a login that also holds a desk role keeps the property permissions an
-# admin already gave them; a dedicated owner login is scoped exactly
-STAFF_ROLES = set(ROLE_NAMES) - {OWNER_ROLE}
 
 
 def ensure_owner_role() -> None:
@@ -81,6 +78,15 @@ def sync_user_access(user: str) -> None:
 	if not links and OWNER_ROLE in held:
 		user_doc.remove_roles(OWNER_ROLE)
 		held.discard(OWNER_ROLE)
+	# a login with any other role (staff, IT, another app) keeps the access
+	# an admin set in Staff & Access: an owner record never rescopes it, or
+	# a property admin could narrow an IT admin or widen another property's staff
+	if held - {OWNER_ROLE} - set(AUTOMATIC_ROLES):
+		if links:
+			frappe.msgprint(_("{0} has staff roles: their property access is left as set in "
+			                  "Staff & Access.").format(user), alert=True)
+		frappe.clear_cache(user=user)
+		return
 	want = {("Room", room) for room in rooms} | {("Property", prop) for prop in properties}
 	existing = frappe.get_all(
 		"User Permission",
@@ -88,10 +94,9 @@ def sync_user_access(user: str) -> None:
 		fields=["name", "allow", "for_value"])
 	have = {(row.allow, row.for_value): row.name for row in existing}
 	# a dedicated owner login must not keep a room they were taken off
-	if not (held & STAFF_ROLES):
-		for key, name in have.items():
-			if key not in want:
-				frappe.delete_doc("User Permission", name, ignore_permissions=True)
+	for key, name in have.items():
+		if key not in want:
+			frappe.delete_doc("User Permission", name, ignore_permissions=True)
 	for allow, value in want:
 		if (allow, value) not in have:
 			frappe.get_doc({
@@ -368,6 +373,24 @@ def save_owner(property: str, owner_name: str, rooms, users,
 
 
 @frappe.whitelist()
+@require_roles("Hotel Admin")
+def owner_portal(owner: str, from_date: str | None = None,
+                 to_date: str | None = None, month: str | None = None) -> dict:
+	"""Admin preview of what a specific Unit Owner sees in their portal (#713),
+	without signing in as them."""
+	doc = frappe.get_doc("Unit Owner", owner)
+	from kamra.authz import assert_property_access
+	assert_property_access(doc.property)
+	start = from_date or nowdate()
+	end = to_date or start
+	out = _portal([doc], doc.property, start, end)
+	out["priceable_types"] = _priceable_types([doc], doc.property) if out["access"] == "Manage" else []
+	if month:
+		out["statement"] = statement([doc], doc.property, month)
+	return out
+
+
+@frappe.whitelist()
 @require_roles(OWNER_ROLE)
 def my_portal(property: str, from_date: str | None = None,
               to_date: str | None = None) -> dict:
@@ -381,6 +404,66 @@ def my_portal(property: str, from_date: str | None = None,
 	out = _portal(docs, property, start, end)
 	out["priceable_types"] = _priceable_types(docs, property) if out["access"] == "Manage" else []
 	return out
+
+
+@frappe.whitelist()
+@require_roles(OWNER_ROLE)
+def my_overview(from_date: str | None = None, to_date: str | None = None,
+                month: str | None = None) -> dict:
+	"""Every property the signed-in owner has units at, side by side (#713):
+	occupancy, room nights and room revenue per property, and with `month`
+	each property's statement. Totals only when every property shares one
+	currency: two currencies don't add up to one number."""
+	from kamra.authz import restricted_properties
+	from kamra.crs import _locale, _sum
+
+	allowed = restricted_properties()
+	by_property: dict[str, list] = {}
+	with _without_desk_permission():
+		for name in frappe.get_all("Unit Owner User", pluck="parent",
+		                           filters={"user": frappe.session.user,
+		                                    "parenttype": "Unit Owner"}):
+			doc = frappe.get_doc("Unit Owner", name)
+			if allowed is None or doc.property in allowed:
+				by_property.setdefault(doc.property, []).append(doc)
+	if not by_property:
+		frappe.throw(_("You don't have units at any property."), frappe.PermissionError)
+	start = from_date or nowdate()
+	end = to_date or start
+	span = date_diff(max(getdate(start), getdate(end)), min(getdate(start), getdate(end))) + 1
+	rows = []
+	for property, docs in by_property.items():
+		part = _portal(docs, property, start, end)
+		row = {
+			"property": property,
+			"property_name": frappe.get_cached_value("Property", property, "property_name") or property,
+			**_locale(property),
+			"units": len(part["units"]),
+			"occupancy_pct": part["occupancy_pct"],
+			"room_nights": part["room_nights"],
+			"revenue": part["revenue"],
+		}
+		if month:
+			s = statement(docs, property, month)
+			row["statement"] = {k: s[k] for k in ("from_date", "to_date", "room_nights", "revenue",
+			                                      "commission", "costs", "payout", "lines", "cost_lines")}
+		rows.append(row)
+	rows.sort(key=lambda r: r["property_name"])
+	units = sum(r["units"] for r in rows)
+	nights = sum(r["room_nights"] for r in rows)
+	totals = {
+		"units": units,
+		"room_nights": nights,
+		"occupancy_pct": round(100 * nights / (units * span), 1) if units and span else 0,
+		"currency": rows[0]["currency"] if _sum(rows, "revenue") is not None else None,
+		"revenue": _sum(rows, "revenue"),
+	}
+	if month:
+		sheets = [{**r["statement"], "currency": r["currency"]} for r in rows]
+		totals["statement"] = {k: _sum(sheets, k) for k in ("revenue", "commission", "costs", "payout")}
+	return {"from_date": str(min(getdate(start), getdate(end))),
+	        "to_date": str(max(getdate(start), getdate(end))),
+	        "properties": rows, "totals": totals}
 
 
 def _priceable_types(docs: list, property: str) -> list[dict]:

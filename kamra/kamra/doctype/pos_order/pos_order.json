@@ -16,10 +16,21 @@
   "sb_who",
   "room",
   "reservation",
+  "room_unverified",
   "sb_items",
   "items",
   "sb_totals",
   "order_total",
+  "levy_label",
+  "levy_percent",
+  "levy_taxable",
+  "levy_amount",
+  "prices_include_tax",
+  "prices_include_levy",
+  "menu_discount",
+  "menu_total",
+  "menu_tax_percent",
+  "menu_tax",
   "column_break_b",
   "posted_to_folio",
   "notes",
@@ -37,6 +48,11 @@
   "accepted_at",
   "paid",
   "payment_mode",
+  "card_network",
+  "card_last4",
+  "paid_amount",
+  "paid_tax",
+  "refunded_amount",
   "guests",
   "customer_name",
   "customer_phone",
@@ -110,6 +126,14 @@
    "options": "Reservation"
   },
   {
+   "default": "0",
+   "description": "A guest's QR room order proved only by room number and last name, not by their stay link. Confirm with the room before charging it.",
+   "fieldname": "room_unverified",
+   "fieldtype": "Check",
+   "label": "Room charge not verified",
+   "read_only": 1
+  },
+  {
    "fieldname": "sb_items",
    "fieldtype": "Section Break",
    "label": "Items"
@@ -131,6 +155,72 @@
    "in_list_view": 1,
    "label": "Order Total",
    "read_only": 1
+  },
+  {
+   "fieldname": "levy_label",
+   "fieldtype": "Data",
+   "label": "Levy Name",
+   "read_only": 1
+  },
+  {
+   "fieldname": "levy_percent",
+   "fieldtype": "Percent",
+   "label": "Levy %",
+   "read_only": 1
+  },
+  {
+   "default": "1",
+   "fieldname": "levy_taxable",
+   "fieldtype": "Check",
+   "label": "Tax Applies To The Levy",
+   "read_only": 1
+  },
+  {
+   "fieldname": "levy_amount",
+   "fieldtype": "Currency",
+   "label": "Levy",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "prices_include_tax",
+   "fieldtype": "Check",
+   "label": "Menu Prices Include Tax",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "prices_include_levy",
+   "fieldtype": "Check",
+   "label": "Menu Prices Include The Levy",
+   "read_only": 1
+  },
+  {
+   "fieldname": "menu_discount",
+   "fieldtype": "Currency",
+   "label": "Discount On Menu Prices",
+   "read_only": 1,
+   "description": "The discount as typed at the till, off the menu prices. Set only where menu prices include tax or the levy."
+  },
+  {
+   "fieldname": "menu_total",
+   "fieldtype": "Currency",
+   "label": "Total At Menu Prices",
+   "read_only": 1,
+   "description": "What the bill comes to at menu prices, after the discount. Set only where menu prices include tax or the levy."
+  },
+  {
+   "fieldname": "menu_tax_percent",
+   "fieldtype": "Percent",
+   "label": "Tax % In Menu Prices",
+   "read_only": 1
+  },
+  {
+   "fieldname": "menu_tax",
+   "fieldtype": "Currency",
+   "label": "Tax In Menu Prices",
+   "read_only": 1,
+   "description": "The tax the bill was priced with. Set only where menu prices include tax."
   },
   {
    "fieldname": "column_break_b",
@@ -235,8 +325,49 @@
    "fieldname": "payment_mode",
    "fieldtype": "Select",
    "label": "Payment Mode",
-   "options": "\nCash\nCard\nUPI\nQRIS\nBank Transfer",
+   "options": "\nCash\nCard\nUPI\nQRIS\nAlipay\nWeChat Pay\nBank Transfer",
    "read_only": 1
+  },
+  {
+   "fieldname": "card_network",
+   "fieldtype": "Select",
+   "label": "Card Network",
+   "options": "\nVisa\nMastercard\nRuPay\nAmerican Express\nDiners Club\nDiscover\nJCB\nUnionPay\nMaestro\nMir\nElo\nOther",
+   "description": "Set when the mode is Card, from the card machine slip.",
+   "no_copy": 1,
+   "search_index": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "card_last4",
+   "fieldtype": "Data",
+   "label": "Card Last 4 Digits",
+   "length": 4,
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "paid_amount",
+   "fieldtype": "Currency",
+   "label": "Paid Amount",
+   "no_copy": 1,
+   "read_only": 1,
+   "description": "What the guest paid, tax included: the most a refund can give back."
+  },
+  {
+   "fieldname": "paid_tax",
+   "fieldtype": "Currency",
+   "label": "Tax Paid",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "refunded_amount",
+   "fieldtype": "Currency",
+   "label": "Refunded",
+   "no_copy": 1,
+   "read_only": 1,
+   "description": "The refunds so far, for lists. POS Refund records are the truth."
   },
   {
    "fieldname": "guests",
@@ -327,7 +458,7 @@
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-23 12:00:00.000000",
+ "modified": "2026-12-14 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "Kamra",
  "name": "POS Order",
@@ -344,7 +475,11 @@
    "report": 1,
    "role": "System Manager",
    "share": 1,
-   "write": 1
+   "write": 1,
+   "manage_outlet": 1,
+   "take_orders": 1,
+   "approve_voids": 1,
+   "approve_refunds": 1
   },
   {
    "create": 1,
@@ -355,7 +490,11 @@
    "report": 1,
    "role": "Hotel Admin",
    "share": 1,
-   "write": 1
+   "write": 1,
+   "manage_outlet": 1,
+   "take_orders": 1,
+   "approve_voids": 1,
+   "approve_refunds": 1
   },
   {
    "create": 1,
@@ -364,14 +503,19 @@
    "read": 1,
    "report": 1,
    "role": "Front Desk",
-   "write": 1
+   "write": 1,
+   "take_orders": 1
   },
   {
    "email": 1,
    "print": 1,
    "read": 1,
    "report": 1,
-   "role": "Finance"
+   "role": "Finance",
+   "manage_outlet": 1,
+   "take_orders": 1,
+   "approve_voids": 1,
+   "approve_refunds": 1
   },
   {
    "create": 1,
@@ -380,7 +524,8 @@
    "read": 1,
    "report": 1,
    "role": "Kamra Agent",
-   "write": 1
+   "write": 1,
+   "take_orders": 1
   },
   {
    "read": 1,
@@ -395,7 +540,10 @@
    "read": 1,
    "report": 1,
    "write": 1,
-   "role": "F&B Manager"
+   "role": "F&B Manager",
+   "approve_voids": 1,
+   "approve_refunds": 1,
+   "take_orders": 1
   }
  ],
  "row_format": "Dynamic",

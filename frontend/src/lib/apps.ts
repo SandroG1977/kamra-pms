@@ -10,6 +10,7 @@ import {
   BadgePercent,
   Share2,
   Network,
+  Inbox,
   MessageCircle,
   PhoneCall,
   BedDouble,
@@ -45,6 +46,7 @@ import {
   Store,
   Tags,
   Ticket,
+  Tv,
   Compass,
   TrendingUp,
   UserCog,
@@ -79,6 +81,8 @@ import { useEffect, useState } from "react"
 
 import { call } from "./api"
 
+import { hasPerm, type Can } from "./can"
+
 /** "Night audit" is what most hotels call End of Day; EOD is what they type. */
 const EOD_KEYWORDS = ["End of day", "EOD", "Close the day", "Roll the date"]
 
@@ -91,7 +95,9 @@ export interface AppNavItem {
   href?: string // external (Frappe Desk, HK mobile app) - opens a new tab
   label: string
   icon: React.ComponentType<{ className?: string; strokeWidth?: number }>
-  roles?: string[] // per-item gate on top of the app's gate
+  roles?: string[] // per-item gate on top of the app's gate (fallback when `perm` is set)
+  /** [doctype, permission type] that shows this item (Role Permission Manager) */
+  perm?: [string, string]
   /** Sidebar section label within an app (e.g. Cashier / Billing / Books). */
   group?: string
   /** Other words search (Ctrl/Cmd+K) finds this page by. */
@@ -107,7 +113,9 @@ export interface AppDef {
   /** @deprecated kept for callers; all apps share APP_TILE */
   tint: string
   description: string
-  roles: string[] // any of these roles can see the app
+  /** fallback only: the app shows when the user holds Property: app_<id>
+   *  (Role Permission Manager); these were its defaults */
+  roles: string[]
   items: AppNavItem[]
   /** extra route prefixes that belong to this app (detail pages etc.) */
   extraPrefixes?: string[]
@@ -133,21 +141,28 @@ export const APPS: AppDef[] = [
       { to: "/in-house", label: "In House", icon: BedDouble,
         keywords: ["Arrivals", "Departures", "In-house guests", "Who is in", "Due out"] },
       { to: "/reservations", label: "Reservations", icon: ClipboardList },
-      { to: "/tape", label: "Tape Chart", icon: LayoutGrid },
+      { to: "/tape", label: "Tape Chart", icon: LayoutGrid, perm: ["Room", "view_tape"] },
       { to: "/room-board", label: "Room Board", icon: DoorOpen,
         keywords: ["Rooms", "Room status", "Out of order", "Room history"] },
-      { to: "/guests", label: "Guest History", icon: Users,
+      // the hotel at a glance on the desk's screen or a TV; opens full screen
+      { href: "/kamra/status-wall", label: "Status Wall", icon: Tv,
+        perm: ["Room", "view_board"],
+        keywords: ["Hotel status", "TV", "Wall screen", "Live board"] },
+      { to: "/guests", label: "Guest History", icon: Users, perm: ["Guest", "handle_guests"],
         keywords: ["Guests", "Guest profiles", "Past guests"] },
       { to: "/billing", label: "Billing", icon: Receipt,
         keywords: ["Folios", "Bills", "Invoices"] },
       { to: "/end-of-day", label: "Night Audit", icon: MoonStar,
         keywords: EOD_KEYWORDS },
-      { to: "/calendar", label: "Calendar", icon: CalendarDays },
-      { to: "/crs", label: "Central Reservations", icon: Search },
-      { to: "/room-blocks", label: "Room Blocks", icon: Lock },
+      { to: "/calendar", label: "Calendar", icon: CalendarDays , perm: ["Room", "view_tape"] },
+      { to: "/crs", label: "Central Reservations", icon: Search , perm: ["Itinerary", "view_trips"] },
+      { to: "/all-properties", label: "All properties", icon: Building2, perm: ["Unit Owner", "read"],
+        roles: ["Hotel Admin", "System Manager", "Administrator"],
+        keywords: ["Owner", "Portfolio", "Arrivals", "Reservations"] },
+      { to: "/room-blocks", label: "Room Blocks", icon: Lock , perm: ["Room Block", "manage_blocks"] },
       { to: "/recreation", label: "Recreation", icon: Dumbbell,
         keywords: ["Gym", "Pool", "Spa", "Membership", "Walk-in"] },
-      { to: "/groups", label: "Group Booking", icon: Users,
+      { to: "/groups", label: "Group Booking", icon: Users, perm: ["Group Booking", "book_group"],
         keywords: ["Groups", "Group bookings", "Rooming list", "Blocks"] },
       { to: "/reports", label: "Reports", icon: ChartLine },
       { to: "/settings/front-desk", label: "Settings", icon: SettingsIcon,
@@ -169,18 +184,34 @@ export const APPS: AppDef[] = [
       // the board is oversight - supervisors and the desk; attendants work
       // from their task list and the phone app
       { to: "/housekeeping-board", label: "Housekeeping Board", icon: LayoutGrid,
+        perm: ["Room", "view_board"],
         keywords: ["Room status", "Dirty rooms", "Assign rooms", "HK board"],
         roles: ["Housekeeping Supervisor", "Front Desk", "Hotel Admin",
                 "System Manager", "Administrator"] },
       { to: "/room-board", label: "Room Board", icon: DoorOpen,
+        perm: ["Room", "view_board"],
         roles: ["Housekeeping Supervisor", "Front Desk", "Hotel Admin",
                 "System Manager", "Administrator"],
         keywords: ["Rooms", "Room history", "Who cleaned", "Room insights"] },
       { to: "/housekeeping", label: "Tasks", icon: ListChecks },
+      { to: "/cleaning-checklists", label: "Cleaning Checklists", icon: ClipboardCheck,
+        roles: ["Housekeeping Supervisor", "Hotel Admin", "System Manager", "Administrator"],
+        keywords: ["Checklist", "Cleaning steps", "Room type checklist", "Inspection"] },
+      // the admin's list per room: housekeeping views it and ticks a room once
+      // a guest has checked in; only Admin > Room Assets changes it
+      { to: "/hk-room-assets", label: "Room Assets", icon: Boxes,
+        perm: ["Housekeeping Task", "do_housekeeping"],
+        keywords: ["Room items", "Check room items", "Missing items", "Asset check"] },
       { to: "/laundry", label: "Laundry", icon: Shirt },
       { to: "/lost-found", label: "Lost & Found", icon: PackageSearch },
       { to: "/reports", label: "Reports", icon: ChartLine },
       { href: "/kamra/hk", label: "Phone App", icon: Smartphone },
+      // the hotel at a glance on a back-office TV; opens full screen
+      { href: "/kamra/status-wall", label: "Status Wall", icon: Tv,
+        perm: ["Room", "view_board"],
+        keywords: ["Hotel status", "TV", "Wall screen", "Live board"],
+        roles: ["Housekeeping Supervisor", "Front Desk", "Hotel Admin",
+                "System Manager", "Administrator"] },
       { to: "/settings/housekeeping", label: "Settings", icon: SettingsIcon,
         roles: ["Housekeeping Supervisor", "Hotel Admin", "System Manager", "Administrator"] },
     ],
@@ -195,6 +226,9 @@ export const APPS: AppDef[] = [
     items: [
       { to: "/tickets", label: "Guest Requests (Tickets)", icon: Ticket, keywords: ["tickets", "service ticket", "complaint", "sla", "request"] },
       { to: "/whatsapp", label: "WhatsApp", icon: MessageCircle },
+      { href: "/kamra/status-wall", label: "Status Wall", icon: Tv,
+        perm: ["Room", "view_board"] },
+      { to: "/channel-inbox", label: "Channel inbox", icon: Inbox, keywords: ["reviews", "OTA messages", "Booking.com messages", "Airbnb messages", "guest reviews"] },
       { to: "/channels", label: "Channels", icon: PhoneCall,
         roles: ["Hotel Admin", "System Manager", "Administrator"] },
       { to: "/reports", label: "Reports", icon: ChartLine },
@@ -240,9 +274,9 @@ export const APPS: AppDef[] = [
       { to: "/banquet-diary", label: "Function Diary", icon: CalendarDays },
       { to: "/banquet-registers", label: "Registers", icon: ScrollText },
       { to: "/banquet-catalogue", label: "Menus & Services", icon: UtensilsCrossed },
-      { to: "/events", label: "All Functions", icon: ListChecks },
+      { to: "/events", label: "All Functions", icon: ListChecks, perm: ["Venue", "read"] },
       { to: "/groups", label: "Groups & Blocks", icon: Users },
-      { to: "/venues", label: "Halls & Venues", icon: Landmark },
+      { to: "/venues", label: "Halls & Venues", icon: Landmark, perm: ["Venue", "read"] },
       { to: "/settings/events", label: "Settings", icon: SettingsIcon,
         roles: ["Revenue Manager", "Hotel Admin", "System Manager", "Administrator"] },
     ],
@@ -275,6 +309,8 @@ export const APPS: AppDef[] = [
       { to: "/vouchers", label: "Vouchers", icon: BadgePercent },
       { to: "/long-stay", label: "Long-stay Discounts", icon: BadgePercent,
         keywords: ["length of stay", "LOS", "weekly", "monthly", "extended stay"] },
+      { to: "/booking-window", label: "Early-bird and last-minute", icon: BadgePercent,
+        keywords: ["early bird", "last minute", "advance purchase", "promotion", "lead time"] },
       { to: "/meal-plans", label: "Meal Plans", icon: UtensilsCrossed },
       { to: "/experiences", label: "Experiences", icon: Compass },
       // also in Admin: Room Types hold the base rates revenue works from
@@ -304,7 +340,8 @@ export const APPS: AppDef[] = [
       { to: "/cashier/sessions", label: "Sessions", icon: Clock, group: "Cashier" },
       { to: "/cashier/petty-cash", label: "Petty Cash", icon: Banknote, group: "Cashier" },
       { to: "/shifts", label: "Shift Handover", icon: Clock, group: "Cashier" },
-      { to: "/cashier/fx", label: "Currency Desk", icon: Calculator, group: "Cashier" },
+      { to: "/cashier/fx", label: "Currency Desk", icon: Calculator, group: "Cashier",
+        perm: ["Exchange Rate", "use_currency_desk"] },
       // Billing
       { to: "/end-of-day", label: "Night Audit", icon: MoonStar, group: "Billing",
         keywords: EOD_KEYWORDS },
@@ -314,9 +351,11 @@ export const APPS: AppDef[] = [
       { to: "/billing", label: "Billing", icon: Receipt, group: "Billing" },
       { to: "/folio-history", label: "Folio History", icon: History, group: "Billing" },
       { to: "/allowances", label: "Allowances to approve", icon: ListChecks, group: "Billing",
+        perm: ["Folio", "bill"],
         keywords: ["Allowance approval", "Write-off", "Manager approval"] },
       // Books
       { to: "/receivables", label: "Receivables", icon: Building2, group: "Books",
+        perm: ["City Ledger Account", "view_account"],
         keywords: ["AR", "Accounts receivable", "City ledger", "Direct bill", "Company invoice"] },
       { to: "/ledgers", label: "Books check", icon: BookOpen, group: "Books",
         keywords: ["Ledgers", "Trial balance", "Journal", "Reconciliation"] },
@@ -336,7 +375,8 @@ export const APPS: AppDef[] = [
         keywords: ["Void reason", "Refund reason", "Allowance"],
         roles: ["Finance", "Hotel Admin", "System Manager", "Administrator"] },
       { to: "/reports", label: "Reports", icon: ChartLine, group: "Books" },
-      { to: "/accounting-export", label: "Accounting Export", icon: FileSpreadsheet, group: "Books" },
+      { to: "/accounting-export", label: "Accounting Export", icon: FileSpreadsheet, group: "Books",
+        perm: ["Folio Ledger Entry", "export_books"] },
       { to: "/settings/finance", label: "Settings", icon: SettingsIcon, group: "Books",
         roles: ["Finance", "Hotel Admin", "System Manager", "Administrator"] },
     ],
@@ -362,6 +402,8 @@ export const APPS: AppDef[] = [
       { to: "/booking-settings/faq", label: "FAQ", icon: HelpCircle },
       { to: "/booking-settings/seo", label: "SEO", icon: Search },
       { to: "/booking-settings/links", label: "Booking links", icon: Link2 },
+      { to: "/ical-sync", label: "Calendar sync (iCal)", icon: CalendarDays,
+        keywords: ["iCal", "Airbnb", "Vrbo", "Booking.com", "ics", "calendar link", "sync calendar", "vacation rental"] },
       { to: "/settings/booking-engine", label: "Settings", icon: SettingsIcon,
         roles: ["Revenue Manager", "Hotel Admin", "System Manager", "Administrator"] },
     ],
@@ -385,6 +427,9 @@ export const APPS: AppDef[] = [
       { to: "/room-types", label: "Room Types", icon: LayoutGrid },
       { to: "/rooms", label: "Rooms", icon: BedDouble,
         keywords: ["Add rooms", "Room setup", "Floors", "Room numbers"] },
+      { to: "/room-assets", label: "Room Assets", icon: Boxes,
+        perm: ["Property", "configure"],
+        keywords: ["Room inventory", "Room items", "Asset count", "Missing items", "Checklist"] },
       { to: "/unit-owners", label: "Unit owners", icon: Building2,
         keywords: ["Owner", "Landlord", "Owner login", "Owner portal"] },
       { to: "/activity", label: "Activity Log", icon: ScrollText },
@@ -470,12 +515,21 @@ export function appForPath(pathname: string, among: AppDef[] = APPS, keep?: stri
  *  property must actually run it. Roles alone were never enough - Front
  *  Desk unlocks both F&B and Banquets, so a serviced-apartment operator
  *  had no way to not see them. */
-export function visibleApps(roles: string[], modules?: string[]): AppDef[] {
+export function visibleApps(roles: string[], modules?: string[], can: Can = null): AppDef[] {
   return APPS.filter(
     (a) =>
-      a.roles.some((r) => roles.includes(r)) &&
-      (a.always || !modules?.length || modules.includes(a.id)),
+      hasPerm(can, roles, "Property", appPerm(a.id), a.roles) &&
+      (!modules?.length || modules.includes(a.id)),
   )
+}
+
+/** The Property permission type that opens an app: app_front_desk, ... */
+export const appPerm = (id: string) => `app_${id.replace(/-/g, "_")}`
+
+/** Is this menu item for this user? Its permission, else its role list. */
+export function itemVisible(item: AppNavItem, roles: string[], can: Can = null): boolean {
+  if (item.perm) return hasPerm(can, roles, item.perm[0], item.perm[1], item.roles)
+  return !item.roles || item.roles.some((r) => roles.includes(r))
 }
 
 /** A connected app from the App Registry (kamra.apps.my_apps): an add-on on
@@ -495,7 +549,9 @@ export function useConnectedApps(): ConnectedApp[] {
   useEffect(() => {
     let live = true
     call<ConnectedApp[]>("kamra.apps.my_apps")
-      .then((rows) => live && setApps(rows ?? []))
+      // the server only stores https addresses; never render another scheme
+      // (javascript:, data:) as a link even if one slipped into the row
+      .then((rows) => live && setApps((rows ?? []).filter((a) => /^https?:\/\//i.test(a.url))))
       .catch(() => undefined)
     return () => {
       live = false

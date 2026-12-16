@@ -22,7 +22,7 @@ FRONT_DESK = {"arrivals", "departures", "in_house", "no_shows_cancels",
 HK = {"hk_tasks", "room_status", "lost_found", "laundry_orders"}
 OPS = {"service_tickets"}
 FO_EXTRA = {"shift_handover", "early_departures"}
-FNB = {"pos_orders", "pos_items", "kitchen_times"}
+FNB = {"pos_orders", "pos_items", "pos_refunds", "kitchen_times"}
 
 # role -> (report tools, custom-report datasets, packs) it must get, exactly
 EXPECTED = {
@@ -91,6 +91,24 @@ class AgentReportAccessTestCase(AuditTestCase):
 				run_report_pack(PROP_A, "housekeeping")
 		finally:
 			frappe.set_user("Administrator")  # nosemgrep: frappe-setuser -- restore
+
+	def test_the_desk_gets_fnb_and_laundry_counts_without_money(self):
+		def columns(role, pack):
+			email = f"ut.reports.{''.join(c for c in role.lower() if c.isalnum())}@test.local"
+			ensure_user(email, [role])
+			frappe.set_user(email)  # nosemgrep: frappe-setuser -- acting as the persona
+			try:
+				out = run_report_pack(PROP_A, pack)
+				return {c["id"] for s in out["sections"] for c in s["columns"]}
+			finally:
+				frappe.set_user("Administrator")  # nosemgrep: frappe-setuser -- restore
+		money = {"grand_total", "amount", "rate"}
+		for pack in ("fnb", "laundry"):
+			desk = columns("Front Desk", pack)
+			self.assertFalse(desk & money, pack)
+			self.assertIn("qty", desk)
+		self.assertIn("covers", columns("Front Desk", "fnb"))
+		self.assertLessEqual({"grand_total", "amount"}, columns("Finance", "fnb"))
 
 	def test_housekeeping_pack_runs_every_section(self):
 		email = "ut.reports.housekeeping@test.local"

@@ -18,10 +18,12 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse
 import frappe
 from frappe.utils import add_to_date, get_url, now_datetime
 
-from kamra.authz import require_roles
+from kamra.authz import require_perm
 from kamra.mcp_tools import TOOL_COUNT
 
 SCOPE = "kamra.mcp"
+# read-only connection: lists and runs only tools that change nothing
+READ_SCOPE = "kamra.mcp.read"
 ACCESS_TTL_HOURS = 1
 REFRESH_TTL_DAYS = 30
 CODE_TTL_MINUTES = 10
@@ -37,6 +39,9 @@ LOOPBACK_PATH = "/callback"
 
 
 def hash_token(raw: str) -> str:
+	# Plain sha256 on purpose. Tokens are secrets.token_urlsafe (high
+	# entropy), not passwords, and grants are looked up by this hash: changing
+	# it orphans every stored grant (CodeQL alert #2, dismissed as false positive).
 	return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -112,7 +117,7 @@ def protected_resource_doc() -> dict:
 		"resource": mcp_resource_url(),
 		"authorization_servers": [issuer_url()],
 		"bearer_methods_supported": ["header"],
-		"scopes_supported": [SCOPE, "offline_access"],
+		"scopes_supported": [SCOPE, READ_SCOPE, "offline_access"],
 	}
 
 
@@ -129,7 +134,7 @@ def authorization_server_doc() -> dict:
 		"code_challenge_methods_supported": ["S256"],
 		"authorization_response_iss_parameter_supported": True,
 		"token_endpoint_auth_methods_supported": ["none"],
-		"scopes_supported": [SCOPE, "offline_access"],
+		"scopes_supported": [SCOPE, READ_SCOPE, "offline_access"],
 		# not implemented: clients register through registration_endpoint (DCR)
 		"client_id_metadata_document_supported": False,
 	}
@@ -293,6 +298,12 @@ def handle_authorize_post(form: dict[str, str]) -> tuple[int, str, str]:
 	if refusal:
 		return 403, "text/html", _error_page(refusal)
 
+	# Read only when the person picks it, or when the client asked for the
+	# read scope alone: a token never gets more than was requested
+	requested = set((form.get("scope") or "").split())
+	read_only = form.get("access") == "read" or (
+		READ_SCOPE in requested and SCOPE not in requested)
+
 	code = new_token()
 	frappe.get_doc(
 		{
@@ -301,7 +312,7 @@ def handle_authorize_post(form: dict[str, str]) -> tuple[int, str, str]:
 			"property": property_name,
 			"client": params["client_id"],
 			"redirect_uri": params["redirect_uri"],
-			"scope": SCOPE,
+			"scope": READ_SCOPE if read_only else SCOPE,
 			"code_hash": hash_token(code),
 			"code_challenge": params["code_challenge"],
 			"code_expires": add_to_date(now_datetime(), minutes=CODE_TTL_MINUTES),
@@ -368,6 +379,8 @@ def _token_from_refresh(form: dict[str, str]) -> tuple[int, dict]:
 		grant.save(ignore_permissions=True)
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 		return _oauth_error("invalid_grant", "Refresh token expired.")
+	if not _user_enabled(grant.user):
+		return _oauth_error("invalid_grant", "This account is disabled.")
 	return _issue_tokens(grant)
 
 
@@ -389,7 +402,7 @@ def _issue_tokens(grant) -> tuple[int, dict]:
 		"token_type": "Bearer",
 		"expires_in": ACCESS_TTL_HOURS * 3600,
 		"refresh_token": refresh,
-		"scope": SCOPE,
+		"scope": grant.scope or SCOPE,
 	}
 
 
@@ -404,7 +417,14 @@ def lookup_access_token(raw: str):
 	grant = frappe.get_doc("MCP OAuth Grant", name)
 	if grant.access_expires and grant.access_expires < now_datetime():
 		return None
+	if not _user_enabled(grant.user):
+		return None
 	return grant
+
+
+def _user_enabled(user: str) -> bool:
+	"""A disabled account loses MCP access and refresh at once, on every path."""
+	return bool(frappe.db.get_value("User", user, "enabled"))
 
 
 def revoke_grants(user: str, property: str | None = None) -> int:
@@ -420,7 +440,7 @@ def revoke_grants(user: str, property: str | None = None) -> int:
 
 
 @frappe.whitelist()
-@require_roles("Front Desk", "Finance", "Revenue Manager", "Housekeeping")
+@require_perm("Property", "use_settings")
 def connect_info(property: str) -> dict:
 	"""AI Provider panel: public MCP URL, Claude shortcut and connection status."""
 	prop_name = frappe.db.get_value("Property", property, "property_name") or property
@@ -456,7 +476,7 @@ def connect_info(property: str) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Front Desk", "Finance", "Revenue Manager", "Housekeeping")
+@require_perm("Property", "use_settings")
 def revoke_my_grants(property: str | None = None) -> dict:
 	n = revoke_grants(frappe.session.user, property or None)
 	from kamra.savings import log_action
@@ -497,6 +517,23 @@ def _consent_page(params: dict[str, str], user: str, properties: list[dict]) -> 
 		val = frappe.utils.escape_html(params.get(key) or "")
 		hidden.append(f'<input type="hidden" name="{key}" value="{val}">')
 	who = frappe.utils.escape_html(user)
+	from kamra.mcp_access import mcp_level
+	access = ""
+	if mcp_level(user) == "manage":
+		# an MCP Read user is read-only already; the choice only matters with Manage
+		requested = set((params.get("scope") or "").split())
+		if READ_SCOPE in requested and SCOPE not in requested:
+			access = (f'<input type="hidden" name="access" value="read">'
+			          f'<p>{frappe._("This AI client asked for read-only access: it can look but not change anything.")}</p>')
+		else:
+			access = f"""
+		  <fieldset>
+		    <legend>{frappe._("Access")}</legend>
+		    <label class="choice"><input type="radio" name="access" value="full" checked>
+		      {frappe._("Full access: the AI can look and make changes your role allows.")}</label>
+		    <label class="choice"><input type="radio" name="access" value="read">
+		      {frappe._("Read only: the AI can look but not change anything.")}</label>
+		  </fieldset>"""
 	description = frappe._(
 		"Your AI provider will act as {0}, within your role. Prices, taxes and "
 		"availability stay in Kamra. Every action is recorded under your name in the Activity log."
@@ -511,6 +548,7 @@ def _consent_page(params: dict[str, str], user: str, properties: list[dict]) -> 
 		  <label>Property
 		    <select name="property">{''.join(options)}</select>
 		  </label>
+		  {access}
 		  <div class="row">
 		    <button type="submit" name="decision" value="allow">Allow</button>
 		    <button type="submit" name="decision" value="deny" class="ghost">Deny</button>
@@ -536,6 +574,9 @@ def _html_shell(title: str, body: str) -> str:
   h1 {{ font-size: 1.25rem; margin: 0 0 .75rem; }}
   p {{ color:#444; }}
   label {{ display:block; font-size:.85rem; font-weight:600; margin: 1rem 0 .4rem; }}
+  fieldset {{ border:0; padding:0; margin: 1rem 0 0; }}
+  legend {{ font-size:.85rem; font-weight:600; margin-bottom:.4rem; }}
+  label.choice {{ font-weight:400; font-size:.95rem; margin:.4rem 0; display:flex; gap:.5rem; align-items:flex-start; }}
   select {{ width:100%; padding:.55rem .7rem; border:1px solid #ccc; border-radius:8px; }}
   .row {{ display:flex; gap:.6rem; margin-top: 1.25rem; }}
   button {{ flex:1; padding:.7rem 1rem; border:0; border-radius:999px;

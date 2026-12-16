@@ -12,8 +12,8 @@ right thing the default and the lawful thing one click:
                      scheduler. Guests on the blacklist are kept (security is
                      the stated purpose) until                      the flag is lifted.
   apply_message_retention
-                     storage limitation for conversations: WhatsApp message
-                     text and AI assistant chats older than
+                     storage limitation for conversations: WhatsApp and
+                     channel (OTA) message text and AI assistant chats older than
                      Property.message_retention_days are cleared nightly;
                      who, when and delivery status stay for audit.
 
@@ -24,9 +24,10 @@ register, and one audit line saying the erasure happened (without the name).
 
 
 import frappe
+from frappe import _
 from frappe.utils import add_days, add_months, cint, getdate, now_datetime, nowdate
 
-from kamra.authz import require_roles
+from kamra.authz import require_perm, restricted_properties
 
 
 def _mask(value: str | None) -> str | None:
@@ -65,17 +66,27 @@ def erase_guest(guest: str, reason: str = "request") -> dict:
 	g = frappe.get_doc("Guest", guest)
 	alias = f"Guest {frappe.generate_hash(length=6).upper()}"
 	secrets = [s for s in {g.full_name, g.phone, g.email, g.id_number,
+	                       g.get("visa_number"),
 	                       f"{g.first_name or ''} {g.last_name or ''}".strip()} if s and len(s) >= 4]
+	# erasure is the whole person, chain-wide: a property-limited admin may not
+	# destroy another property's register, so that takes a chain-wide admin
+	allowed = restricted_properties()
+	if allowed is not None and set(frappe.get_all(
+			"Reservation", filters={"guest": guest}, pluck="property", distinct=True)) - allowed:
+		frappe.throw(_("This guest also stayed at a property you don't manage. "
+		               "Ask an admin with access to every property to erase them."),
+		             frappe.PermissionError)
 	reservations = frappe.get_all("Reservation", filters={"guest": guest}, pluck="name")
 	counts = {"files": 0, "messages": 0, "occupants": 0}
 
 	# 1. the profile itself, photos included
-	for field in ("id_file", "address_proof_file", "photo"):
+	for field in ("id_file", "address_proof_file", "photo", "visa_file"):
 		counts["files"] += _delete_files("Guest", guest, field)
 	counts["files"] += _delete_files("Guest", guest)
 	blank = {"first_name": alias, "last_name": "", "full_name": alias, "phone": "", "email": "",
 	         "id_type": "", "id_number": "", "id_place_of_issue": "", "id_issue_date": None,
 	         "id_expiry_date": None, "nationality": "", "address_line": "", "city": "",
+	         "visa_type": "", "visa_number": "", "visa_expiry_date": None, "visa_file": None,
 	         "id_file": None, "address_proof_file": None, "photo": None, "date_of_birth": None, "gender": "",
 	         "guest_notes": "Profile erased.", "vip": 0, "marketing_consent": 0}
 	frappe.db.set_value("Guest", guest, {k: v for k, v in blank.items() if g.meta.has_field(k)},
@@ -117,6 +128,17 @@ def erase_guest(guest: str, reason: str = "request") -> dict:
 		                                            "from_number": "", "guest": None},
 		                    update_modified=False)
 		counts["messages"] += 1
+	# channel messages and reviews (#537): the guest's own words go; a
+	# review keeps its score and source, the hotel's reply loses the name
+	for m in frappe.get_all("OTA Message", filters={"guest": guest}, pluck="name"):
+		frappe.db.set_value("OTA Message", m, {"content": "[erased]", "guest": None}, update_modified=False)
+		counts["messages"] += 1
+	for r in frappe.get_all("Guest Review", filters={"guest": guest}, pluck="name"):
+		frappe.db.set_value("Guest Review", r, {"content": "[erased]", "guest_name": alias, "guest": None},
+		                    update_modified=False)
+		counts["messages"] += 1
+	_scrub_text("OTA Message", ("content",), secrets, alias)
+	_scrub_text("Guest Review", ("content", "guest_name", "reply", "draft"), secrets, alias)
 	_scrub_text("Copilot Conversation", ("messages", "title"), secrets, alias)
 	_scrub_text("Communication", ("content", "subject", "recipients", "sender", "phone_no"), secrets, alias)
 
@@ -133,24 +155,36 @@ def erase_guest(guest: str, reason: str = "request") -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles(scope={"guest": "Guest"})
+@require_perm("Guest", "configure", scope={"guest": "Guest"})
 def export_guest_data(guest: str) -> dict:
 	"""Right to access: everything Kamra holds about one guest, readable."""
 	g = frappe.get_doc("Guest", guest)
 	profile = {f.fieldname: g.get(f.fieldname) for f in g.meta.fields
 	           if f.fieldtype not in ("Section Break", "Column Break", "Tab Break") and g.get(f.fieldname)}
-	stays = frappe.get_all("Reservation", filters={"guest": guest},
+	# a property-limited caller gets only their properties' records
+	allowed = restricted_properties()
+	scope = {"guest": guest}
+	if allowed is not None:
+		scope["property"] = ("in", sorted(allowed) or [""])
+	stays = frappe.get_all("Reservation", filters=scope,
 	                       fields=["name", "property", "check_in_date", "check_out_date", "status",
 	                               "adults", "children", "source"], order_by="check_in_date desc")
-	folios = frappe.get_all("Folio", filters={"guest": guest},
+	folios = frappe.get_all("Folio", filters=scope,
 	                        fields=["name", "reservation", "status", "grand_total", "balance"])
-	messages = frappe.get_all("WhatsApp Message", filters={"guest": guest},
+	messages = frappe.get_all("WhatsApp Message", filters=scope,
 	                          fields=["creation", "direction", "status", "template_name"],
 	                          order_by="creation desc", limit=200)
+	ota_messages = frappe.get_all("OTA Message", filters=scope,
+	                              fields=["sent_at", "direction", "reservation", "content"],
+	                              order_by="sent_at desc", limit=200)
+	reviews = frappe.get_all("Guest Review", filters=scope,
+	                         fields=["received_at", "source", "score", "reservation", "content", "reply"],
+	                         order_by="received_at desc", limit=200)
 	from kamra.savings import log_action
 	log_action("export_guest_data", "Guest", guest, rationale="Data access request answered")
 	return {"generated_on": str(frappe.utils.now_datetime()), "guest": guest, "profile": profile,
 	        "stays": stays, "bills": folios, "messages": messages,
+	        "channel_messages": ota_messages, "reviews": reviews,
 	        "note": "Bills and stay dates are kept as tax records even after erasure."}
 
 
@@ -206,11 +240,12 @@ def apply_message_retention() -> dict:
 		if d <= 0:
 			continue
 		cutoff = add_days(now, -d)
-		names = frappe.get_all("WhatsApp Message", pluck="name", filters={
-			"property": prop, "creation": ("<", cutoff), "content": ("not in", ("", "[erased]"))})
-		for name in names:
-			frappe.db.set_value("WhatsApp Message", name, "content", "", update_modified=False)
-		messages += len(names)
+		for doctype in ("WhatsApp Message", "OTA Message"):
+			names = frappe.get_all(doctype, pluck="name", filters={
+				"property": prop, "creation": ("<", cutoff), "content": ("not in", ("", "[erased]"))})
+			for name in names:
+				frappe.db.set_value(doctype, name, "content", "", update_modified=False)
+			messages += len(names)
 		chats += _clear_chats({"property": prop, "modified": ("<", cutoff)})
 	chats += _clear_chats({"property": ("is", "not set"),
 	                       "modified": ("<", add_days(now, -min(set_days)))})
@@ -254,7 +289,7 @@ def set_marketing_consent(guest: str, consent, source: str, property: str | None
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Front Desk", "Kamra Agent", scope={"guest": "Guest"})
+@require_perm("Guest", "handle_guests", scope={"guest": "Guest"})
 def update_marketing_consent(guest: str, consent) -> dict:
 	"""Desk toggle in the guest profile: record or withdraw consent."""
 	set_marketing_consent(guest, consent, "Desk")

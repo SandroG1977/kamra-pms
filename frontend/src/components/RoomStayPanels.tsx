@@ -15,6 +15,8 @@ import { cn } from "../lib/utils"
 import { Badge } from "./ui/badge"
 import { Button } from "./ui/button"
 import type { RoomDetail } from "../lib/rooms"
+import { CardNetworkPicker } from "./CardNetworkPicker"
+import { cardArgs, cardProblem, isCard } from "../lib/cardNetwork"
 
 
 const inputCls =
@@ -27,7 +29,7 @@ const CATEGORIES = [
 const PRIORITIES = ["Low", "Medium", "High", "Urgent"]
 const CHARGE_TYPES = [
   "Food & Beverage", "Minibar", "Laundry", "Spa", "Taxi",
-  "Early Check-in", "Late Checkout", "Pet Charge", "Misc",
+  "Early Check-in", "Late Checkout", "Pet Charge", "Stolen / Damaged Items", "Misc",
 ]
 
 function Note({ tone, children }: { tone: "error" | "ok"; children: React.ReactNode }) {
@@ -251,9 +253,9 @@ export function StayBilling({ d, onChanged }: { d: RoomDetail; onChanged: () => 
     description: "",
     amount: "",
     gst_rate: "0",
-    is_alcohol: false,
+    is_alcohol: false, levy: true,
   })
-  const [pay, setPay] = useState({ folio: "", mode: locale().payment_modes[0] ?? "Cash", amount: "", reference: "" })
+  const [pay, setPay] = useState({ folio: "", mode: locale().payment_modes[0] ?? "Cash", amount: "", reference: "", network: "", last4: "" })
   // one key per Collect press: a retry after a lost response replays (#550)
   const [payKey, setPayKey] = useState(newIdempotencyKey)
 
@@ -459,6 +461,16 @@ export function StayBilling({ d, onChanged }: { d: RoomDetail; onChanged: () => 
           />
           {t("Alcohol")}
         </label>)}
+        {loc.levy_choice && charge.charge_type !== "Stolen / Damaged Items" && (
+        <label className="flex min-h-11 items-center gap-2 text-sm text-zinc-600">
+          <input
+            type="checkbox"
+            className="size-5 accent-brand-600"
+            checked={charge.levy}
+            onChange={(e) => setCharge({ ...charge, levy: e.target.checked })}
+          />
+          {t("Add {levy}", { levy: loc.levy_choice })}
+        </label>)}
         <p className="text-xs text-zinc-400">
           {t("The hotel's billing rules pick the folio, and food and drink take the hotel's food tax rate.")}
         </p>
@@ -474,6 +486,7 @@ export function StayBilling({ d, onChanged }: { d: RoomDetail; onChanged: () => 
                 amount: Number(charge.amount),
                 gst_rate: Number(charge.gst_rate),
                 is_alcohol: charge.is_alcohol ? 1 : 0,
+                levy: charge.levy ? 1 : 0,
               })
               setCharge({ ...charge, description: "", amount: "", is_alcohol: false })
             }, t("Charge posted."))
@@ -516,6 +529,11 @@ export function StayBilling({ d, onChanged }: { d: RoomDetail; onChanged: () => 
               ))}
             </select>
           </label>
+          {isCard(pay.mode) && (
+            <div className="sm:col-span-2">
+              <CardNetworkPicker size="md" network={pay.network} last4={pay.last4} onChange={(patch) => setPay({ ...pay, ...patch })} />
+            </div>
+          )}
           <label className="block text-sm text-zinc-600">
             {t("Amount")}
             <input
@@ -536,7 +554,7 @@ export function StayBilling({ d, onChanged }: { d: RoomDetail; onChanged: () => 
         </div>
         <Button
           className="min-h-11 px-4"
-          disabled={busy || !pay.folio || !(Number(pay.amount) > 0)}
+          disabled={busy || !pay.folio || !(Number(pay.amount) > 0) || !!cardProblem(pay.mode, pay.network, pay.last4)}
           onClick={() =>
             act(async () => {
               await call("kamra.api.add_folio_payment", {
@@ -545,10 +563,11 @@ export function StayBilling({ d, onChanged }: { d: RoomDetail; onChanged: () => 
                 kind: "Payment",
                 amount: Number(pay.amount),
                 reference: pay.reference || undefined,
+                ...cardArgs(pay.mode, pay.network, pay.last4),
                 idempotency_key: payKey,
               })
               setPayKey(newIdempotencyKey())
-              setPay({ ...pay, amount: "", reference: "" })
+              setPay({ ...pay, amount: "", reference: "", network: "", last4: "" })
             }, t("Payment recorded."))
           }
         >

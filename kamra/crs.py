@@ -25,7 +25,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, date_diff, getdate
 
-from kamra.authz import require_roles
+from kamra.authz import require_perm
 
 
 def permitted_properties() -> set[str]:
@@ -43,13 +43,13 @@ def assert_property_access(property: str):
 
 
 @frappe.whitelist()
-@require_roles("Front Desk", "Revenue Manager", "Hotel Admin", "Kamra Agent")
+@require_perm("Reservation", "plan_stays")
 def crs_search(check_in_date: str, check_out_date: str,
                adults: int = 2, children: int = 0):
 	"""Find a room across the chain: for every property the user can access,
 	the room types with space for these dates and their all-in rate."""
-	from kamra.api import available_rooms
 	from kamra.pricing import quote
+	from kamra.siu.availability import free_to_sell
 
 	nights = max(1, date_diff(check_out_date, check_in_date))
 	results = []
@@ -65,7 +65,7 @@ def crs_search(check_in_date: str, check_out_date: str,
 			# capacity gate: skip a type that can't sleep the party
 			if rt.adults_capacity and int(adults) > rt.adults_capacity:
 				continue
-			free = available_rooms(prop, rt.name, check_in_date, check_out_date)
+			free = free_to_sell(prop, rt.name, check_in_date, check_out_date)
 			if not free:
 				continue
 			try:
@@ -77,11 +77,13 @@ def crs_search(check_in_date: str, check_out_date: str,
 			room_types.append({
 				"room_type": rt.name,
 				"room_type_name": rt.room_type_name,
-				"available": len(free),
+				"available": free,
 				"adults_capacity": rt.adults_capacity,
 				"children_capacity": rt.children_capacity,
-				"total": round(total, 0),
-				"per_night": round(total / nights, 0) if nights else total,
+				# the quote's own figures: the screen rounds them to the
+				# hotel's currency
+				"total": round(total, 3),
+				"per_night": round(total / nights, 3),
 			})
 		if room_types:
 			p = frappe.db.get_value(
@@ -90,12 +92,14 @@ def crs_search(check_in_date: str, check_out_date: str,
 				"property": prop,
 				"property_name": p.property_name,
 				"city": p.city,
+				**_locale(prop),
 				"available_rooms": sum(r["available"] for r in room_types),
 				"from_rate": min(r["per_night"] for r in room_types),
 				"room_types": room_types,
 			})
-	# cheapest-entry-point first
-	results.sort(key=lambda r: r["from_rate"])
+	# grouped by currency, cheapest entry point first inside each: a bare
+	# number can't rank two currencies
+	results.sort(key=lambda r: (r["currency"] or "", r["from_rate"]))
 	return {
 		"check_in_date": check_in_date,
 		"check_out_date": check_out_date,
@@ -187,24 +191,37 @@ def _locale(property: str) -> dict:
 	        "currency_symbol": loc.get("currency_symbol") or ""}
 
 
+def _printed(row: dict, key: str) -> float:
+	"""One leg's figure as the screens print it: half up, in its currency's
+	decimals."""
+	from kamra.ledger import currency_digits, round_to
+	return round_to(row.get(key), currency_digits(row["currency"]))
+
+
 def _sum(rows: list[dict], key: str):
 	"""A combined figure only when every leg is in one currency - two
-	currencies don't add up to one number."""
+	currencies don't add up to one number. It adds the legs as printed, so a
+	total is never a cent off the figures above it."""
+	from kamra.ledger import currency_digits, round_to
 	if len({r["currency"] for r in rows}) > 1:
 		return None
-	return round(sum(float(r.get(key) or 0) for r in rows), 2)
+	if not rows:
+		return 0
+	return round_to(sum(_printed(r, key) for r in rows),
+	                currency_digits(rows[0]["currency"]))
 
 
 @frappe.whitelist()
-@require_roles("Front Desk", "Kamra Agent")
+@require_perm("Reservation", "handle_stays")
 def quote_itinerary(legs, adults: int = 2, children: int = 0,
                     company: str | None = None):
 	"""Price a multi-property trip before booking it: each leg priced by
 	get_quote (the same engine create_booking uses), rooms free per leg,
 	and the combined total. legs: [{property, room_type, check_in_date,
 	check_out_date, adults?, children?, meal_plan?, rate_plan?}]."""
-	from kamra.api import available_rooms, get_quote
+	from kamra.api import get_quote
 	from kamra.booking_refs import resolve_room_type
+	from kamra.siu.availability import free_to_sell
 
 	out = []
 	for leg in _parse_legs(legs):
@@ -225,8 +242,8 @@ def quote_itinerary(legs, adults: int = 2, children: int = 0,
 			"room_type_name": frappe.db.get_value(
 				"Room Type", rt, "room_type_name"),
 			"nights": date_diff(leg["check_out_date"], leg["check_in_date"]),
-			"available": len(available_rooms(
-				prop, rt, leg["check_in_date"], leg["check_out_date"])),
+			"available": free_to_sell(
+				prop, rt, leg["check_in_date"], leg["check_out_date"]),
 			"amount_after_tax": q.get("amount_after_tax"),
 			# the advance this leg's dates ask for at its property
 			"advance_percent": q["advance"]["percent"],
@@ -292,7 +309,7 @@ def _savepoint(fn):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Front Desk", "Kamra Agent")
+@require_perm("Reservation", "handle_stays")
 def create_itinerary(legs, guest_name: str | None = None,
                      phone: str | None = None, guest: str | None = None,
                      adults: int = 2, children: int = 0,
@@ -344,7 +361,7 @@ def create_itinerary(legs, guest_name: str | None = None,
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Front Desk", "Kamra Agent")
+@require_perm("Reservation", "handle_stays")
 def add_itinerary_leg(itinerary: str, property: str, room_type: str,
                       check_in_date: str, check_out_date: str,
                       adults: int = 2, children: int = 0,
@@ -410,7 +427,7 @@ def _legs_of(names: list[str]) -> dict[str, list[dict]]:
 
 
 @frappe.whitelist()
-@require_roles("Front Desk", "Finance", "Kamra Agent")
+@require_perm("Itinerary", "view_trips")
 def get_itinerary(itinerary: str):
 	"""A trip with its legs in date order: each leg's property, dates,
 	status, price, advance paid and deposit still due, plus the combined
@@ -464,7 +481,7 @@ def get_itinerary(itinerary: str):
 
 
 @frappe.whitelist()
-@require_roles("Front Desk", "Finance", "Kamra Agent")
+@require_perm("Itinerary", "view_trips")
 def list_itineraries(search: str | None = None, limit: int = 50):
 	"""Recent trips the user can work with (every leg at a property they
 	may access), newest first, with their legs and status."""
@@ -491,7 +508,7 @@ def list_itineraries(search: str | None = None, limit: int = 50):
 
 
 @frappe.whitelist()
-@require_roles("Front Desk", "Kamra Agent")
+@require_perm("Reservation", "handle_stays")
 def cancel_itinerary_preview(itinerary: str):
 	"""What cancelling the whole trip would cost now: each leg's own
 	cancellation_preview (its property's policy) and the total fee. Legs
@@ -512,7 +529,7 @@ def cancel_itinerary_preview(itinerary: str):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Front Desk", "Kamra Agent")
+@require_perm("Reservation", "handle_stays")
 def cancel_itinerary(itinerary: str, reason: str = "Guest request",
                      note: str | None = None, waive_fee: int = 0):
 	"""Cancel every confirmed leg of a trip, each through cancel_reservation
@@ -536,9 +553,11 @@ def cancel_itinerary(itinerary: str, reason: str = "Guest request",
 
 # ── one advance for the whole trip ───────────────────────────────────────
 
-def allocate_trip_advance(rows: list[dict], amount: float) -> list[float]:
+def allocate_trip_advance(rows: list[dict], amount: float,
+                          currency: str | None = None) -> list[float]:
 	"""Split one trip payment across its legs (rows in date order, each
-	{due, open}: advance still due, and the bill not yet paid).
+	{due, open}: advance still due, and the bill not yet paid), in the
+	currency's advance decimals.
 
 	First every leg gets up to its own advance still due, earliest stay
 	first, so each hotel is secured to its own policy before any money
@@ -546,19 +565,22 @@ def allocate_trip_advance(rows: list[dict], amount: float) -> list[float]:
 	unpaid bill, then the next: one leg is never paid more than it costs,
 	so no hotel ends the stay holding money it has to refund. A payment
 	larger than the whole trip's unpaid total is refused by the caller."""
+	from kamra.pricing import advance_round
+
 	shares = [0.0] * len(rows)
-	left = round(float(amount), 2)
+	left = advance_round(amount, currency)
 	for key in ("due", "open"):
 		for i, r in enumerate(rows):
-			room = round(float(r[key]) - shares[i], 2)
+			room = advance_round(float(r[key]) - shares[i], currency)
 			take = min(left, max(room, 0.0))
-			shares[i] = round(shares[i] + take, 2)
-			left = round(left - take, 2)
+			shares[i] = advance_round(shares[i] + take, currency)
+			left = advance_round(left - take, currency)
 	return shares
 
 
 def _trip_advance(itinerary: str, amount=None) -> dict:
 	from kamra.api import _DEPOSIT_STATUSES
+	from kamra.pricing import advance_digits, advance_round
 
 	trip = get_itinerary(itinerary)
 	legs = [leg for leg in trip["legs"] if leg["status"] in _DEPOSIT_STATUSES]
@@ -568,19 +590,27 @@ def _trip_advance(itinerary: str, amount=None) -> dict:
 	if len({leg["currency"] for leg in legs}) > 1:
 		frappe.throw(_("The stays on this trip are in different currencies. "
 		               "Take the advance on each stay instead."))
-	rows = [{"due": float(leg["deposit_due"] or 0),
-	         "open": max(0.0, round(float(leg["amount_after_tax"] or 0)
-	                                - float(leg["advance_paid"] or 0), 2))}
-	        for leg in legs]
-	due = round(sum(r["due"] for r in rows), 2)
-	unpaid = round(sum(r["open"] for r in rows), 2)
-	amount = round(float(amount), 2) if amount not in (None, "") else due
+	currency = legs[0]["currency"]
+	rows = []
+	for leg in legs:
+		# a stay can take what the screens print for it, or its own bill where
+		# printing rounds that down (whole rupiah on a bill with sen)
+		bill = max(_printed(leg, "amount_after_tax"),
+		           advance_round(leg["amount_after_tax"], currency))
+		rows.append({"due": float(leg["deposit_due"] or 0),
+		             "open": max(0.0, advance_round(
+			             bill - float(leg["advance_paid"] or 0), currency))})
+	due = advance_round(sum(r["due"] for r in rows), currency)
+	unpaid = advance_round(sum(r["open"] for r in rows), currency)
+	amount = (advance_round(amount, currency)
+	          if amount not in (None, "") else due)
 	if amount <= 0:
 		frappe.throw(_("Enter the advance amount."))
-	if amount > unpaid + 0.005:
+	if amount > unpaid:
+		digits = advance_digits(currency)
 		frappe.throw(_("{0} is more than the trip still owes ({1}).").format(
-			f"{amount:,.2f}", f"{unpaid:,.2f}"))
-	shares = allocate_trip_advance(rows, amount)
+			f"{amount:,.{digits}f}", f"{unpaid:,.{digits}f}"))
+	shares = allocate_trip_advance(rows, amount, currency)
 	return {
 		"itinerary": trip["name"], "amount": amount,
 		"currency": legs[0]["currency"],
@@ -602,7 +632,7 @@ def _trip_advance(itinerary: str, amount=None) -> dict:
 
 
 @frappe.whitelist()
-@require_roles("Front Desk", "Finance", "Kamra Agent")
+@require_perm("Folio", "bill")
 def trip_advance_preview(itinerary: str, amount: float | None = None):
 	"""How one advance for the whole trip would be split across its legs,
 	before taking it: each leg's advance % and amount still due, and its
@@ -612,7 +642,7 @@ def trip_advance_preview(itinerary: str, amount: float | None = None):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Front Desk", "Finance", "Kamra Agent")
+@require_perm("Folio", "bill")
 def record_trip_advance(itinerary: str, amount: float, mode: str = "Cash",
                         reference: str | None = None, pin: str | None = None,
                         idempotency_key: str | None = None):

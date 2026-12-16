@@ -17,12 +17,16 @@ import { Download,
   XCircle,
 } from "lucide-react"
 import { Link, useNavigate, useOutletContext, useParams } from "react-router-dom"
-import { call, guestSearch, setGuestBlacklist, type GuestHit } from "../lib/api"
+import { call, getCurrentProperty, guestSearch, setGuestBlacklist, type GuestHit } from "../lib/api"
 import { useAuth } from "../lib/auth"
 import { serverError, updateResource } from "../lib/resource"
 import type { ShellContext } from "../AppShell"
 import EditableNationality from "../components/EditableNationality"
 import GuestDocuments, { GuestAvatar, type GuestDocs } from "../components/GuestDocuments"
+import { LoyaltyPoints } from "../components/DeskExtras"
+
+
+import TaxExemptControl from "../components/TaxExemptControl"
 import { Badge } from "../components/ui/badge"
 import { Button } from "../components/ui/button"
 import {
@@ -32,7 +36,7 @@ import {
   CardTitle,
 } from "../components/ui/card"
 import { cn } from "../lib/utils"
-import { cur, moneyLocale } from "../lib/money"
+import { cur, fmtAmount } from "../lib/money"
 import { t as translate, useUILanguage } from "../lib/i18n"
 
 /** Guest profile hub - the person is the center, stays hang off them.
@@ -69,6 +73,8 @@ interface Journey {
     id_expiry_date: string | null
     blacklisted: 0 | 1
     blacklist_reason: string | null
+    tax_exempt: 0 | 1
+    tax_exempt_reason: string | null
     marketing_consent: 0 | 1
     marketing_consent_date: string | null
     marketing_consent_source: string | null
@@ -96,7 +102,7 @@ interface Journey {
 }
 
 const inr = (n: number) =>
-  Number(n).toLocaleString(moneyLocale(), { maximumFractionDigits: 0 })
+  fmtAmount(n)
 
 const eventIcon = {
   booking: CalendarPlus,
@@ -359,8 +365,8 @@ export default function GuestJourney() {
   const { name } = useParams()
   const navigate = useNavigate()
   const { canBook, openBooking } = useOutletContext<ShellContext>()
-  const { roles } = useAuth()
-  const canBlacklist = BLACKLIST_ROLES.some((r) => roles.includes(r))
+  const { allowed } = useAuth()
+  const canBlacklist = allowed("Guest", "configure", BLACKLIST_ROLES)
   const [data, setData] = useState<Journey | null>(null)
   const [merging, setMerging] = useState(false)
   const [confirmAnon, setConfirmAnon] = useState(false)
@@ -553,7 +559,7 @@ export default function GuestJourney() {
                       <div className="flex flex-wrap items-baseline gap-x-3">
                         {e.reference && e.type !== "agent" ? (
                           <Link
-                            to={`/reservations?q=${encodeURIComponent(e.reference)}`}
+                            to={`/reservations?open=${encodeURIComponent(e.reference)}`}
                             className="text-sm font-medium text-brand-700 hover:underline"
                             title={translate("Open {v0}", { v0: String(e.reference) })}
                           >
@@ -666,6 +672,16 @@ export default function GuestJourney() {
                       : translate("Opted out on {v0} ({v1})", consentWhen)}
                 </p>
               </div>
+              <LoyaltyPoints property={getCurrentProperty()} guest={guest.name} />
+
+
+              <TaxExemptControl
+                doctype="Guest"
+                name={guest.name}
+                exempt={Boolean(guest.tax_exempt)}
+                reason={guest.tax_exempt_reason}
+                onDone={load}
+              />
               {canBlacklist && (
                 <BlacklistControl
                   guest={guest.name}

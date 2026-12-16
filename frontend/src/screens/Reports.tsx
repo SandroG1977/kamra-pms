@@ -4,7 +4,7 @@ import { Mail, Plus, Printer, Trash2 } from "lucide-react"
 import { call, getCurrentProperty } from "../lib/api"
 import { Button } from "../components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card"
-import { cur, moneyLocale } from "../lib/money"
+import { cur, fmtAmount } from "../lib/money"
 import { useT, serverLang, t as translate } from "../lib/i18n"
 import { useAuth } from "../lib/auth"
 
@@ -95,13 +95,18 @@ interface Flash {
   today: Day | null
   mtd: Day & { occupancy_pct: number }
   movement: { arrivals: number; departures: number; in_house: number; no_shows: number }
-  collections: { modes: { mode: string; txns: number; total: number }[]; grand_total: number }
+  collections: {
+    modes: { mode: string; txns: number; total: number }[]
+    grand_total: number
+    at_till?: number
+    not_at_till?: number
+  }
   trend: Day[]
   outlook: { date: string; booked: number; occupancy_pct: number }[]
 }
 
 const inr = (n: number) =>
-  Number(n).toLocaleString(moneyLocale(), { maximumFractionDigits: 0 })
+  fmtAmount(n)
 
 function todayISO() {
   return new Date().toISOString().slice(0, 10)
@@ -138,8 +143,8 @@ function Stat(props: { label: string; value: string; sub?: string }) {
 
 export default function Reports({ initialTab = "saved" }: { initialTab?: Tab }) {
   const { t, lang: language } = useT()
-  const { roles } = useAuth()
-  const canSeeVoids = roles.some((r) => VOID_REPORT_ROLES.includes(r))
+  const { roles, allowed } = useAuth()
+  const canSeeVoids = allowed("Folio", "audit_voids", VOID_REPORT_ROLES)
   const canShare = roles.some((r) => EDIT_ROLES.includes(r))
 
   const [tab, setTab] = useState<Tab>(initialTab)
@@ -1173,6 +1178,24 @@ function FlashPanel(props: {
                   {inr(d.collections.grand_total)}
                 </span>
               </div>
+              {d.collections.not_at_till !== undefined && (
+                <>
+                  <div className="flex justify-between py-0.5 text-zinc-500">
+                    <span>{t("Taken at a till")}</span>
+                    <span>
+                      {cur()}
+                      {inr(d.collections.at_till ?? 0)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-0.5 text-zinc-500">
+                    <span>{t("Not at a till")}</span>
+                    <span>
+                      {cur()}
+                      {inr(d.collections.not_at_till)}
+                    </span>
+                  </div>
+                </>
+              )}
             </CardContent>
           </Card>
         </div>

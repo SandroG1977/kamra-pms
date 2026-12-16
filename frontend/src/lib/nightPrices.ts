@@ -48,3 +48,69 @@ export function typedNights(
 /** A price typed equal to what Kamra would charge is not an override. */
 export const isOverride = (price: number | undefined, rate: number, digits: number) =>
   price !== undefined && toUnits(price, digits) !== toUnits(rate, digits)
+
+/** A night as the desk reads it: weekday, day and month ("Thu 11 Sep"), in the
+ *  reader's locale. The date is read as written ("YYYY-MM-DD"), never shifted
+ *  by the browser's time zone. */
+export function nightLabel(date: string, locale?: string | string[]): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(date)
+  if (!m) return date
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).toLocaleDateString(locale, {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+  })
+}
+
+/** The night a server message is about: the first of `dates` it names. */
+export function nightInMessage(message: string, dates: string[]): string | null {
+  return dates.find((d) => message.includes(d)) ?? null
+}
+
+/** Every night in `dates` at one price (the desk's "same price every night");
+ *  a night already at that price is not an override. */
+export function samePrice(
+  price: number,
+  nights: { date: string; price: number }[],
+  digits: number,
+): Record<string, number> {
+  return Object.fromEntries(nights.filter((n) => isOverride(price, n.price, digits)).map((n) => [n.date, price]))
+}
+
+/** A percentage typed to raise (or, with a minus, lower) prices: "10",
+ *  "+10%", "-7.5". Null for zero, -100 or less, over 1000 or not a number. */
+export function parsePercent(text: string): number | null {
+  const m = /^([+-]?\d+(?:\.\d+)?)\s*%?$/.exec(text.trim())
+  if (!m) return null
+  const n = Number(m[1])
+  return n !== 0 && n > -100 && n <= 1000 ? n : null
+}
+
+/** What a night sells for with a Percent season on its BAR: nothing rounded,
+ *  and the busy-house rule on top where one applies (its premium, then its
+ *  minimum). The screen formats it like any other price. */
+export function raisedPrice(bar: number, percent: number, busy?: { premium_pct: number; min_rate: number } | null) {
+  const season = (bar * (100 + percent)) / 100
+  return busy ? Math.max((season * (100 + busy.premium_pct)) / 100, busy.min_rate) : season
+}
+
+export interface Cell {
+  row: number
+  col: number
+}
+
+/** Every cell of the block between two cells of a grid, row by row. */
+export function cellsBetween(a: Cell, b: Cell): Cell[] {
+  const out: Cell[] = []
+  for (let row = Math.min(a.row, b.row); row <= Math.max(a.row, b.row); row++)
+    for (let col = Math.min(a.col, b.col); col <= Math.max(a.col, b.col); col++) out.push({ row, col })
+  return out
+}
+
+/** What a tap (or a key press) on a night leaves picked: with `several` it adds
+ *  or takes that night; otherwise that night alone, or nothing if it already
+ *  was the only one. */
+export function tapped(sel: string[], key: string, several: boolean): string[] {
+  if (several) return sel.includes(key) ? sel.filter((k) => k !== key) : [...sel, key]
+  return sel.length === 1 && sel[0] === key ? [] : [key]
+}

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 import { clampGuests, maxCapacity } from "../lib/occupancy"
+import { CountInput } from "../components/CountInput"
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import {
   ArrowLeft,
@@ -13,12 +14,13 @@ import {
   Users,
 } from "lucide-react"
 import { callGuest } from "../lib/api"
+import TrackingConsent from "../components/TrackingConsent"
 import { serverError } from "../lib/resource"
 import { accentVars } from "../lib/accents"
 import { Badge } from "../components/ui/badge"
 import { Button } from "../components/ui/button"
 import { Sheet } from "../components/ui/sheet"
-import { cur, moneyLocale, adoptUiLocale } from "../lib/money"
+import { cur, adoptUiLocale, fmtAmount } from "../lib/money"
 import { formatPhoneDisplay, formatPhoneTel } from "../lib/phone"
 import { petChargeBasis } from "../lib/pets"
 import { useT, t as translate } from "../lib/i18n"
@@ -32,7 +34,7 @@ import ChildAges, {
 
 
 const inr = (n: number) =>
-  n.toLocaleString(moneyLocale(), { maximumFractionDigits: 0 })
+  fmtAmount(n)
 
 interface Resolved {
   kind: "listing" | "site" | "property"
@@ -50,12 +52,15 @@ interface Showcase {
     name: string
     property_name: string
     description: string | null
+    permit_id?: string | null
     logo_url: string | null
     hero_image: string | null
     brand_accent: string | null
     payment_mode: string
     cleaning_fee: number
     pets_allowed?: number
+    ga4_measurement_id?: string | null
+    meta_pixel_id?: string | null
     pet_charge?: number
     pet_charge_basis?: string
     security_deposit_amount: number
@@ -229,8 +234,6 @@ export default function PublicListing() {
   const [childAgesState, setChildAges] = useState<ChildAge[]>([])
   const childAges = sizeAges(childAgesState, search.children)
   const agesMissing = search.children > 0 && !agesToSend(childAges)
-  const [adultsStr, setAdultsStr] = useState<string | null>(null)
-  const [childrenStr, setChildrenStr] = useState<string | null>(null)
   const [petsStr, setPetsStr] = useState<string | null>(null)
   const [booking, setBooking] = useState<string | null>(null)
   const [form, setForm] = useState({
@@ -525,6 +528,9 @@ export default function PublicListing() {
                 {isSite ? p.description : primary?.description}
               </p>
             )}
+            {p.permit_id && (
+              <p className="text-xs text-zinc-500">{t("Permit / registration ID")}: {p.permit_id}</p>
+            )}
 
             {!isSite && primary && primary.amenities.length > 0 && (
               <ul className="flex flex-wrap gap-2">
@@ -731,46 +737,13 @@ export default function PublicListing() {
                   <span className="mb-1 block text-sm font-medium text-zinc-600">
                     {t("Adults")}
                   </span>
-                  <div className="flex h-11 items-center rounded-lg border border-zinc-300 bg-white focus-within:outline-2 focus-within:outline-offset-1 focus-within:outline-brand-600">
-                    <button
-                      type="button"
-                      aria-label={t("Decrease adults")}
-                      disabled={search.adults <= 1}
-                      onClick={() => setSearch((s) => ({ ...s, adults: Math.max(1, s.adults - 1) }))}
-                      className="flex h-full w-10 shrink-0 items-center justify-center rounded-l-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-30 disabled:pointer-events-none transition-colors"
-                    >
-                      <Minus className="size-4" />
-                    </button>
-                    <input
-                      type="number"
-                      min={1}
-                      max={maxAdults || undefined}
-                      className="h-full w-full border-0 bg-transparent text-center text-base font-medium text-zinc-900 focus:outline-none focus:ring-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                      value={adultsStr !== null ? adultsStr : search.adults}
-                      onFocus={(e) => e.target.select()}
-                      onChange={(e) => {
-                        const val = e.target.value
-                        setAdultsStr(val)
-                        if (val !== "") {
-                          const n = parseInt(val, 10)
-                          if (!isNaN(n)) setSearch((s) => ({ ...s, adults: clampGuests(n, 1, maxAdults) }))
-                        }
-                      }}
-                      onBlur={() => {
-                        setAdultsStr(null)
-                        setSearch((s) => ({ ...s, adults: clampGuests(s.adults || 1, 1, maxAdults) }))
-                      }}
-                    />
-                    <button
-                      type="button"
-                      aria-label={t("Increase adults")}
-                      disabled={maxAdults > 0 && search.adults >= maxAdults}
-                      onClick={() => setSearch((s) => ({ ...s, adults: clampGuests(s.adults + 1, 1, maxAdults) }))}
-                      className="flex h-full w-10 shrink-0 items-center justify-center rounded-r-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-30 disabled:pointer-events-none transition-colors"
-                    >
-                      <Plus className="size-4" />
-                    </button>
-                  </div>
+                  <CountInput
+                    min={1}
+                    max={maxAdults}
+                    inputClassName={inputCls}
+                    value={search.adults}
+                    onChange={(n) => setSearch({ ...search, adults: n })}
+                  />
                   {atAdultCap && (
                     <span className="mt-1 block text-xs text-rose-600">
                       {t("Sleeps up to {n}", { n: maxAdults })}
@@ -781,46 +754,13 @@ export default function PublicListing() {
                   <span className="mb-1 block text-sm font-medium text-zinc-600">
                     {t("Children")}
                   </span>
-                  <div className="flex h-11 items-center rounded-lg border border-zinc-300 bg-white focus-within:outline-2 focus-within:outline-offset-1 focus-within:outline-brand-600">
-                    <button
-                      type="button"
-                      aria-label={t("Decrease children")}
-                      disabled={search.children <= 0}
-                      onClick={() => setSearch((s) => ({ ...s, children: Math.max(0, s.children - 1) }))}
-                      className="flex h-full w-10 shrink-0 items-center justify-center rounded-l-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-30 disabled:pointer-events-none transition-colors"
-                    >
-                      <Minus className="size-4" />
-                    </button>
-                    <input
-                      type="number"
-                      min={0}
-                      max={maxChildren || undefined}
-                      className="h-full w-full border-0 bg-transparent text-center text-base font-medium text-zinc-900 focus:outline-none focus:ring-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                      value={childrenStr !== null ? childrenStr : search.children}
-                      onFocus={(e) => e.target.select()}
-                      onChange={(e) => {
-                        const val = e.target.value
-                        setChildrenStr(val)
-                        if (val !== "") {
-                          const n = parseInt(val, 10)
-                          if (!isNaN(n)) setSearch((s) => ({ ...s, children: clampGuests(n, 0, maxChildren) }))
-                        }
-                      }}
-                      onBlur={() => {
-                        setChildrenStr(null)
-                        setSearch((s) => ({ ...s, children: clampGuests(s.children || 0, 0, maxChildren) }))
-                      }}
-                    />
-                    <button
-                      type="button"
-                      aria-label={t("Increase children")}
-                      disabled={maxChildren > 0 && search.children >= maxChildren}
-                      onClick={() => setSearch((s) => ({ ...s, children: clampGuests(s.children + 1, 0, maxChildren) }))}
-                      className="flex h-full w-10 shrink-0 items-center justify-center rounded-r-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-30 disabled:pointer-events-none transition-colors"
-                    >
-                      <Plus className="size-4" />
-                    </button>
-                  </div>
+                  <CountInput
+                    min={0}
+                    max={maxChildren}
+                    inputClassName={inputCls}
+                    value={search.children}
+                    onChange={(n) => setSearch({ ...search, children: n })}
+                  />
                   {atChildCap && (
                     <span className="mt-1 block text-xs text-rose-600">
                       {t("Up to {n} children", { n: maxChildren })}
@@ -1026,6 +966,8 @@ export default function PublicListing() {
           )}
         </Sheet>
       )}
+      <TrackingConsent key={resolved.property} property={resolved.property}
+        ga4={p.ga4_measurement_id} pixel={p.meta_pixel_id} />
     </div>
   )
 }

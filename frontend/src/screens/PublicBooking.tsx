@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState } from "react"
 import { singleRoomMaxCapacity } from "../lib/occupancy"
+import { CountInput } from "../components/CountInput"
 import PrivacyNotice, { setPrivacyTerms } from "../components/PrivacyNotice"
+import TrackingConsent from "../components/TrackingConsent"
+import { trackEvent as trackConsentEvent } from "../lib/tracking"
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom"
 import {
+  AlertCircle,
   ArrowRight,
   BedDouble,
   CalendarDays,
@@ -27,12 +31,13 @@ import {
   X,
   Zap,
 } from "lucide-react"
-import { callGuest, getDefaultProperty } from "../lib/api"
+import { callGuest, getDefaultProperty, newIdempotencyKey } from "../lib/api"
 import { serverError } from "../lib/resource"
 import { accentVars } from "../lib/accents"
 import { Badge } from "../components/ui/badge"
 import { Button } from "../components/ui/button"
 import { Sheet } from "../components/ui/sheet"
+import PinMap, { type Pin } from "../components/PinMap"
 import { cur, locale, adoptUiLocale, fmtAmount } from "../lib/money"
 import { formatPhoneDisplay, formatPhoneTel } from "../lib/phone"
 import { petChargeBasis } from "../lib/pets"
@@ -50,22 +55,12 @@ const inr = (n: number) =>
   fmtAmount(n)
 const money = (n: number) => `${cur()}${inr(n)}`
 
-function trackEvent(name: string, payload: Record<string, unknown>) {
+function trackEvent(name: "search" | "begin_checkout" | "purchase", payload: Record<string, unknown>) {
+  trackConsentEvent(name, payload)
   try {
-    const win = window as unknown as {
-      dataLayer?: unknown[]
-      fbq?: (...args: unknown[]) => void
-    }
-    win.dataLayer = win.dataLayer || []
-    win.dataLayer.push({ event: name, ...payload })
-    if (typeof win.fbq === "function") {
-      const fbEventMap: Record<string, string> = {
-        search: "Search",
-        begin_checkout: "InitiateCheckout",
-        purchase: "Purchase",
-      }
-      const fbName = fbEventMap[name] || name
-      win.fbq("track", fbName, payload)
+    const win = window as unknown as { dataLayer?: unknown[] }
+    if (Array.isArray(win.dataLayer)) {
+      win.dataLayer.push({ event: name, ...payload })
     }
   } catch {
     // tracking must never break the booking flow
@@ -79,6 +74,7 @@ interface Showcase {
     name: string
     property_name: string
     description: string | null
+    permit_id?: string | null
     logo_url: string | null
     hero_image: string | null
     brand_accent: string | null
@@ -127,6 +123,7 @@ interface Showcase {
     og_image: string | null
     page_slug: string | null
     google_tag_manager_id?: string | null
+    ga4_measurement_id?: string | null
     meta_pixel_id?: string | null
   }
   room_types: {
@@ -171,6 +168,8 @@ interface Showcase {
     description: string | null
     image_url: string | null
     gst_rate: number
+    /** what the guest pays for one, where extras carry the levy */
+    levy_gross?: number
   }[]
 }
 
@@ -248,25 +247,93 @@ interface PropertyCard {
   from_rate: number
 }
 
-/** /book on a site with several properties: pick one, then book it. Each
- *  card opens that property's own page with the stay already filled in. */
+/** One room type that can take the stay, from search_properties. */
+interface PlaceResult {
+  property: string
+  property_name: string
+  property_slug: string
+  city: string | null
+  room_type: string
+  room_type_name: string
+  location_name: string | null
+  image: string | null
+  latitude: number | null
+  longitude: number | null
+  distance_km: number | null
+  amount_after_tax: number
+  nights: number
+  rooms_left: number
+  needs_confirmation: boolean
+  currency_symbol: string
+}
+
+type Stay = ReturnType<typeof stayFromParams>
+
+/** /book on a site with several properties: search them all by place, dates
+ *  and guests (#868), or pick one, then book it. Each card opens that
+ *  property's own page with the stay already filled in. */
 function PropertyChooser({
   properties,
+  radii,
+  search,
+  setSearch,
   stayPath,
   query,
 }: {
   properties: PropertyCard[]
+  radii: number[]
+  search: Stay
+  setSearch: (fn: (s: Stay) => Stay) => void
   stayPath: string
   query: string
 }) {
-  const { t } = useT()
+  const { t, tn } = useT()
   useEffect(() => {
     document.title = t("Places to stay - book direct")
   }, [t])
-  const linkFor = (slug: string) => {
+  const linkFor = (slug: string, room?: string) => {
     const qs = new URLSearchParams(query)
     qs.set("property", slug)
+    if (room) qs.set("room", room)
     return `/book${stayPath}?${qs}`
+  }
+  const [place, setPlace] = useState("")
+  const [radius, setRadius] = useState(0)
+  const [found, setFound] = useState<{
+    center: { latitude: number; longitude: number } | null
+    results: PlaceResult[]
+    more: boolean
+  } | null>(null)
+  const [searching, setSearching] = useState(false)
+  const [searchError, setSearchError] = useState<string | null>(null)
+
+  function runSearch(e: React.FormEvent) {
+    e.preventDefault()
+    setSearching(true)
+    setSearchError(null)
+    callGuest<NonNullable<typeof found>>("kamra.public_api.search_properties", {
+      place,
+      check_in_date: search.check_in_date,
+      check_out_date: search.check_out_date,
+      adults: search.adults,
+      children: search.children,
+      radius_km: radius || undefined,
+    })
+      .then(setFound)
+      .catch((err) => {
+        setFound(null)
+        setSearchError(serverError(err) || t("Search failed. Please try again."))
+      })
+      .finally(() => setSearching(false))
+  }
+
+  // one numbered pin per property, in the order the results show them
+  const pinNo: Record<string, number> = {}
+  const pins: Pin[] = []
+  for (const r of found?.results ?? []) {
+    if (r.property in pinNo || r.latitude == null || r.longitude == null) continue
+    pinNo[r.property] = pins.length + 1
+    pins.push({ lat: r.latitude, lon: r.longitude, label: String(pins.length + 1), title: r.property_name })
   }
   return (
     <div className="min-h-screen bg-zinc-50">
@@ -282,6 +349,158 @@ function PropertyChooser({
           </div>
           <LanguageSwitcher />
         </div>
+        <form
+          onSubmit={runSearch}
+          className="mt-8 grid grid-cols-2 gap-3 rounded-2xl border border-zinc-200 bg-white p-4 md:grid-cols-6"
+        >
+          <label className="col-span-2 block">
+            <span className="mb-1 block text-xs font-medium text-zinc-500">{t("Where")}</span>
+            <input
+              type="search"
+              className={inputCls}
+              value={place}
+              maxLength={100}
+              placeholder={t("Town, area or property")}
+              onChange={(e) => setPlace(e.target.value)}
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-zinc-500">{t("Check-in")}</span>
+            <input
+              type="date"
+              className={inputCls}
+              value={search.check_in_date}
+              min={todayPlus(0)}
+              onChange={(e) => {
+                const check_in_date = e.target.value
+                if (!parseDate(check_in_date)) return
+                const next = addDays(check_in_date, 1)
+                setSearch((s) => ({
+                  ...s,
+                  check_in_date,
+                  check_out_date: s.check_out_date > check_in_date ? s.check_out_date : next,
+                }))
+              }}
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-zinc-500">{t("Check-out")}</span>
+            <input
+              type="date"
+              className={inputCls}
+              value={search.check_out_date}
+              min={addDays(search.check_in_date, 1)}
+              onChange={(e) => {
+                const check_out_date = e.target.value
+                if (parseDate(check_out_date) && check_out_date > search.check_in_date)
+                  setSearch((s) => ({ ...s, check_out_date }))
+              }}
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-zinc-500">{t("Adults")}</span>
+            <CountInput
+              min={1}
+              max={30}
+              inputClassName={inputCls}
+              value={search.adults}
+              onChange={(n) => setSearch((s) => ({ ...s, adults: n }))}
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-zinc-500">{t("Children")}</span>
+            <CountInput
+              min={0}
+              max={20}
+              inputClassName={inputCls}
+              value={search.children}
+              onChange={(n) => setSearch((s) => ({ ...s, children: n }))}
+            />
+          </label>
+          {radii.length > 0 && (
+            <label className="col-span-2 block md:col-span-2">
+              <span className="mb-1 block text-xs font-medium text-zinc-500">{t("Distance")}</span>
+              <select className={inputCls} value={radius} onChange={(e) => setRadius(Number(e.target.value))}>
+                <option value={0}>{t("Only this place")}</option>
+                {radii.map((km) => (
+                  <option key={km} value={km}>{t("Within {n} km", { n: km })}</option>
+                ))}
+              </select>
+            </label>
+          )}
+          <div className={`col-span-2 flex items-end ${radii.length ? "md:col-span-4" : "md:col-span-6"}`}>
+            <Button type="submit" disabled={searching} className="w-full md:w-auto">
+              <Search className="size-4" aria-hidden />
+              {searching ? t("Searching…") : t("Search")}
+            </Button>
+          </div>
+        </form>
+
+        {searchError && (
+          <p role="alert" className="mt-4 rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{searchError}</p>
+        )}
+
+        {found && (
+          <section className="mt-8" aria-live="polite">
+            <h2 className="text-lg font-semibold text-zinc-900">
+              {found.results.length
+                ? tn(found.results.length, "{n} stay found", "{n} stays found")
+                : t("Nothing free for these dates and guests. Try other dates or a wider distance.")}
+            </h2>
+            {pins.length > 0 && (
+              <div className="mt-4">
+                <PinMap
+                  pins={pins}
+                  center={found.center ? { lat: found.center.latitude, lon: found.center.longitude } : null}
+                />
+              </div>
+            )}
+            <ul className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {found.results.map((r) => (
+                <li key={`${r.property}/${r.room_type}`}>
+                  <Link
+                    to={linkFor(r.property_slug, r.room_type)}
+                    className="group flex h-full gap-3 overflow-hidden rounded-2xl border border-zinc-200 bg-white p-3 transition hover:border-zinc-300 hover:shadow-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600"
+                  >
+                    <div className="relative size-24 shrink-0 overflow-hidden rounded-xl bg-zinc-100">
+                      {r.image && <img src={r.image} alt="" loading="lazy" className="size-full object-cover" />}
+                      {pinNo[r.property] && (
+                        <span className="absolute start-1 top-1 flex size-6 items-center justify-center rounded-full bg-brand-700 text-xs font-semibold text-white">
+                          {pinNo[r.property]}
+                        </span>
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-semibold text-zinc-900">{r.room_type_name}</p>
+                      <p className="truncate text-sm text-zinc-600">
+                        {[r.property_name, r.location_name || r.city].filter(Boolean).join(" · ")}
+                      </p>
+                      {r.distance_km != null && (
+                        <p className="mt-0.5 inline-flex items-center gap-1 text-xs text-zinc-500">
+                          <MapPin className="size-3" aria-hidden />
+                          {t("{n} km away", { n: r.distance_km })}
+                        </p>
+                      )}
+                      <p className="mt-1 text-sm text-zinc-500">
+                        <span className="text-base font-semibold text-zinc-900">
+                          {r.currency_symbol}{inr(r.amount_after_tax)}
+                        </span>{" "}
+                        {tn(r.nights, "for {n} night, all in", "for {n} nights, all in")}
+                      </p>
+                      {r.needs_confirmation && (
+                        <p className="text-xs text-amber-700">{t("The property confirms this party size")}</p>
+                      )}
+                    </div>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+            {found.more && (
+              <p className="mt-3 text-sm text-zinc-500">{t("More places match. Type a more exact place to see them.")}</p>
+            )}
+          </section>
+        )}
+
         <div className="mt-8 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
           {properties.map((p) => (
             <Link
@@ -492,6 +711,7 @@ function PhotoStrip({ photos, name, onOpen }: {
 export interface RoomParty {
   adults: number
   children: number
+  child_ages?: ChildAge[]
 }
 
 function distributeGuests(adults: number, children: number, rooms: number): RoomParty[] {
@@ -506,9 +726,52 @@ function distributeGuests(adults: number, children: number, rooms: number): Room
     if (remA > 0) remA--
     const c = baseC + (remC > 0 ? 1 : 0)
     if (remC > 0) remC--
-    list.push({ adults: Math.max(1, a), children: c })
+    list.push({ adults: a, children: c, child_ages: Array(c).fill("") })
   }
   return list
+}
+
+/** Prefer structured `room_index` (0-based) from the server; fall back to text. */
+function matchesRoomError(
+  errorMsg: string | null | undefined,
+  roomIdx: number,
+  roomTypeName?: string,
+  roomTypeDoc?: string,
+  errorRoomIndex?: number | null,
+): boolean {
+  if (errorRoomIndex != null) return errorRoomIndex === roomIdx
+  if (!errorMsg) return false
+  const lower = errorMsg.toLowerCase()
+  const roomNum = roomIdx + 1
+  if (lower.includes(`room ${roomNum}`) || lower.includes(`room #${roomNum}`) || lower.includes(`quarto ${roomNum}`) || lower.includes(`habitación ${roomNum}`)) {
+    return true
+  }
+  if (roomTypeName && lower.includes(roomTypeName.toLowerCase())) {
+    return true
+  }
+  if (roomTypeDoc && lower.includes(roomTypeDoc.toLowerCase())) {
+    return true
+  }
+  return false
+}
+
+/** Read `room_index` from a Frappe `_server_messages` payload, if present. */
+function roomIndexFromError(e: unknown): number | null {
+  try {
+    const body = (e as { body?: string }).body
+    if (!body) return null
+    const parsed = JSON.parse(body) as { _server_messages?: string }
+    const msgs = JSON.parse(parsed._server_messages ?? "[]") as unknown[]
+    for (const raw of msgs) {
+      const m = typeof raw === "string" ? JSON.parse(raw) : raw
+      if (m && typeof (m as { room_index?: unknown }).room_index === "number") {
+        return (m as { room_index: number }).room_index
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return null
 }
 
 export default function PublicBooking() {
@@ -541,6 +804,7 @@ export default function PublicBooking() {
   const [data, setData] = useState<Showcase | null>(null)
   // several properties live on one site: the guest picks one first
   const [properties, setProperties] = useState<PropertyCard[]>([])
+  const [radii, setRadii] = useState<number[]>([])
   // A property slug where the check-in date goes (/book/kamra-demo-palace,
   // a hand-typed or older link) means that property, not a date.
   const slugInPath = params.checkin && !parseDate(params.checkin) ? params.checkin : null
@@ -570,6 +834,9 @@ export default function PublicBooking() {
     }
   }, [minRoomsNeeded, search.rooms])
 
+  const [showCustomParties, setShowCustomParties] = useState(false)
+  const [sameRoomError, setSameRoomError] = useState<string | null>(null)
+
   const [activeRoomIndex, setActiveRoomIndex] = useState(0)
   const [selectedRooms, setSelectedRooms] = useState<Record<number, {
     room_type: string
@@ -584,10 +851,6 @@ export default function PublicBooking() {
     inventory: Record<string, number>
   } | null>(null)
 
-  const [adultsStr, setAdultsStr] = useState<string | null>(null)
-  const [childrenStr, setChildrenStr] = useState<string | null>(null)
-  const [roomsStr, setRoomsStr] = useState<string | null>(null)
-
   const curRooms = search.rooms || 1
   const [customParties, setCustomParties] = useState<RoomParty[] | null>(null)
 
@@ -596,11 +859,13 @@ export default function PublicBooking() {
     : distributeGuests(search.adults, search.children, curRooms)
 
   function updateRoomParty(roomIdx: number, newAdults: number, newChildren: number) {
-    const nextAdults = Math.max(1, Math.min(10, newAdults))
+    const nextAdults = Math.max(0, Math.min(10, newAdults))
     const nextChildren = Math.max(0, Math.min(10, newChildren))
-    const updated = roomParties.map((p, i) =>
-      i === roomIdx ? { adults: nextAdults, children: nextChildren } : { ...p }
-    )
+    const updated = roomParties.map((p, i) => {
+      if (i !== roomIdx) return { ...p }
+      const resizedAges = sizeAges(p.child_ages || [], nextChildren)
+      return { adults: nextAdults, children: nextChildren, child_ages: resizedAges }
+    })
     setCustomParties(updated)
     const totalA = updated.reduce((sum, p) => sum + p.adults, 0)
     const totalC = updated.reduce((sum, p) => sum + p.children, 0)
@@ -612,10 +877,17 @@ export default function PublicBooking() {
     })
   }
 
+  function updateRoomChildAges(roomIdx: number, newAges: ChildAge[]) {
+    const updated = roomParties.map((p, i) =>
+      i === roomIdx ? { ...p, child_ages: newAges } : { ...p }
+    )
+    setCustomParties(updated)
+  }
+
   function addRoom() {
     if (curRooms >= 10) return
     const nextRooms = curRooms + 1
-    const newParty: RoomParty = { adults: 2, children: 0 }
+    const newParty: RoomParty = { adults: 2, children: 0, child_ages: [] }
     const updated = [...roomParties, newParty]
     setCustomParties(updated)
     const totalA = updated.reduce((sum, p) => sum + p.adults, 0)
@@ -646,12 +918,44 @@ export default function PublicBooking() {
     }
   }
 
+  function applySameForAllRooms() {
+    const curSel = selectedRooms[activeRoomIndex]
+    if (!curSel) return
+    const rtName = curSel.room_type
+    const rtData = results[rtName]
+    const totalAvail = rtData?.rooms_left ?? 0
+    if (totalAvail < curRooms) {
+      setSameRoomError(t("Only {n} rooms available for {roomType}.", { n: totalAvail, roomType: curSel.room_type_name }))
+      return
+    }
+    setSameRoomError(null)
+    const updated: Record<number, { room_type: string; room_type_name: string; meal_plan: string; amount: number; advance_due: number }> = {}
+    for (let i = 0; i < curRooms; i++) {
+      const roomQuotes = multiRoomResults?.rooms?.[i]
+      const matchingQuote = roomQuotes?.find((r) => r.room_type === rtName)
+      const matchingPlan = matchingQuote?.plans?.find((p) => p.meal_plan === curSel.meal_plan)
+      updated[i] = {
+        room_type: curSel.room_type,
+        room_type_name: curSel.room_type_name,
+        meal_plan: curSel.meal_plan,
+        amount: matchingPlan ? matchingPlan.amount_after_tax : curSel.amount,
+        advance_due: matchingPlan ? (matchingPlan.advance_due || 0) : curSel.advance_due,
+      }
+    }
+    setSelectedRooms(updated)
+  }
+
   const [results, setResults] = useState<Record<string, StayResult>>({})
   const [loadingRates, setLoadingRates] = useState(false)
   const [ratesFailed, setRatesFailed] = useState(false)
   const [childAgesState, setChildAges] = useState<ChildAge[]>([])
   const childAges = sizeAges(childAgesState, search.children)
-  const agesMissing = search.children > 0 && !agesToSend(childAges)
+  // multi-room keeps ages on each party; single-room uses the global list
+  const agesMissing = (search.rooms || 1) > 1
+    ? roomParties.some(
+        (p) => p.children > 0 && !agesToSend(sizeAges(p.child_ages || [], p.children)),
+      )
+    : search.children > 0 && !agesToSend(childAges)
   const [editing, setEditing] = useState(false)
   const [mealFilter, setMealFilter] = useState<string | null>(null)
   const [availableOnly, setAvailableOnly] = useState(false)
@@ -673,6 +977,8 @@ export default function PublicBooking() {
   const [voucherMsg, setVoucherMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [done, setDone] = useState<{
     reservation: string
+    reservations?: string[]
+    group_booking?: string
     amount: number
     advance_due: number
     balance_at_hotel: number
@@ -683,6 +989,7 @@ export default function PublicBooking() {
   } | null>(null)
   const [copiedPix, setCopiedPix] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [errorRoomIndex, setErrorRoomIndex] = useState<number | null>(null)
   const [loadFailed, setLoadFailed] = useState(false)
   const [busy, setBusy] = useState(false)
 
@@ -694,6 +1001,7 @@ export default function PublicBooking() {
     setProperty(null)
     setResults({})
     setError(null)
+    setErrorRoomIndex(null)
     setLoadFailed(false)
     callGuest<{
       mode: string
@@ -701,6 +1009,7 @@ export default function PublicBooking() {
       sites?: typeof sites
       listing_slug?: string
       properties?: PropertyCard[]
+      radius_km?: number[]
       ui_locale?: { currency_symbol?: string; locale?: string }
     }>("kamra.public_api.catalog_index", propertySlug ? { property_slug: propertySlug } : {})
       .then((idx) => {
@@ -713,6 +1022,7 @@ export default function PublicBooking() {
           // nothing to show until the guest picks a property
           adoptUiLocale(idx.ui_locale)
           setProperties(idx.properties ?? [])
+          setRadii(idx.radius_km ?? [])
           return null
         }
         if (idx.mode === "sites" && idx.sites) {
@@ -849,7 +1159,18 @@ export default function PublicBooking() {
     setLoadingRates(true)
     setRatesFailed(false)
     const curRooms = search.rooms || 1
-    const partyList = roomParties
+    const partyList = roomParties.map((p) => ({
+      adults: p.adults,
+      children: p.children,
+      child_ages: agesToSend(sizeAges(p.child_ages || [], p.children)),
+    }))
+    const trackSearch = () => trackEvent("search", {
+      check_in_date: search.check_in_date,
+      check_out_date: checkOut,
+      adults: search.adults,
+      children: search.children,
+      rooms: curRooms,
+    })
 
     if (curRooms > 1) {
       callGuest<{
@@ -866,15 +1187,21 @@ export default function PublicBooking() {
       }).then((resp) => {
         if (resp && resp.multi_room && Array.isArray(resp.rooms)) {
           setMultiRoomResults(resp)
+          trackSearch()
           const activeRows = resp.rooms[activeRoomIndex] || resp.rooms[0] || []
           const map: Record<string, StayResult> = {}
           activeRows.forEach((r) => (map[r.room_type] = r))
           setResults(map)
         }
-      }).catch(() => {
+      }).catch((e) => {
         setResults({})
         setMultiRoomResults(null)
         setRatesFailed(true)
+        const idx = roomIndexFromError(e)
+        if (idx != null) {
+          setError(serverError(e))
+          setErrorRoomIndex(idx)
+        }
       }).finally(() => setLoadingRates(false))
       return
     }
@@ -893,13 +1220,7 @@ export default function PublicBooking() {
       const map: Record<string, StayResult> = {}
       rows.forEach((r) => (map[r.room_type] = r))
       setResults(map)
-      trackEvent("search", {
-        check_in_date: search.check_in_date,
-        check_out_date: checkOut,
-        adults: search.adults,
-        children: search.children,
-        rooms_count: rows.length,
-      })
+      trackSearch()
       // a selection the new search can no longer sell is dropped
       const pick = linkPick.current
       if (pick) {
@@ -962,6 +1283,10 @@ export default function PublicBooking() {
     }
   }
 
+  // one key per booking attempt: a retry of the same request (double tap,
+  // lost response) replays it, any change to what is booked gets a new key
+  const attempt = useRef<{ body: string; key: string } | null>(null)
+
   async function submitBooking() {
     const isMulti = (search.rooms || 1) > 1
     if (!property) return
@@ -969,6 +1294,15 @@ export default function PublicBooking() {
     if (isMulti && Object.keys(selectedRooms).length < (search.rooms || 1)) return
     setBusy(true)
     setError(null)
+    setErrorRoomIndex(null)
+
+    if (isMulti && roomParties.some((p) => p.adults < 1)) {
+      const badIdx = roomParties.findIndex((p) => p.adults < 1)
+      setError(t("Each room must have at least 1 adult."))
+      setErrorRoomIndex(badIdx >= 0 ? badIdx : null)
+      setBusy(false)
+      return
+    }
 
     const roomsPayload = isMulti
       ? Object.entries(selectedRooms).map(([idx, sel]) => {
@@ -978,13 +1312,38 @@ export default function PublicBooking() {
             meal_plan: sel.meal_plan,
             adults: party.adults,
             children: party.children,
+            child_ages: agesToSend(sizeAges(party.child_ages || [], party.children)),
           }
         })
       : undefined
 
+    const body = {
+      property,
+      room_type: isMulti ? selectedRooms[0]?.room_type : booking,
+      check_in_date: search.check_in_date,
+      check_out_date: checkOut,
+      adults: search.adults,
+      children: search.children,
+      child_ages: agesToSend(childAges),
+      pets: search.pets,
+      ...form,
+      meal_plan: isMulti ? selectedRooms[0]?.meal_plan : selected?.meal_plan,
+      voucher_code: appliedVoucher,
+      source_tag: sourceTag || undefined,
+      rooms: roomsPayload,
+      addons: Object.entries(addons)
+        .filter(([, qty]) => qty > 0)
+        .map(([experience, qty]) => ({ experience, qty })),
+    }
+    const fingerprint = JSON.stringify(body)
+    if (attempt.current?.body !== fingerprint)
+      attempt.current = { body: fingerprint, key: newIdempotencyKey() }
+
     try {
       const res = await callGuest<{
         reservation: string
+        reservations?: string[]
+        group_booking?: string
         amount_after_tax: number
         advance_due: number
         balance_at_hotel: number
@@ -992,28 +1351,11 @@ export default function PublicBooking() {
         pix_key?: string | null
         pix_beneficiary?: string | null
         hotel_phone?: string | null
-      }>("kamra.public_api.book",
-        {
-          property,
-          room_type: isMulti ? selectedRooms[0]?.room_type : booking,
-          check_in_date: search.check_in_date,
-          check_out_date: checkOut,
-          adults: search.adults,
-          children: search.children,
-          child_ages: agesToSend(childAges),
-          pets: search.pets,
-          ...form,
-          meal_plan: isMulti ? selectedRooms[0]?.meal_plan : selected?.meal_plan,
-          voucher_code: appliedVoucher,
-          source_tag: sourceTag || undefined,
-          rooms: roomsPayload,
-          addons: Object.entries(addons)
-            .filter(([, qty]) => qty > 0)
-            .map(([experience, qty]) => ({ experience, qty })),
-        },
-      )
+      }>("kamra.public_api.book", { ...body, idempotency_key: attempt.current.key })
       setDone({
         reservation: res.reservation,
+        reservations: res.reservations,
+        group_booking: res.group_booking,
         amount: res.amount_after_tax,
         advance_due: Number(res.advance_due || 0),
         balance_at_hotel: Number(res.balance_at_hotel ?? res.amount_after_tax ?? 0),
@@ -1022,29 +1364,49 @@ export default function PublicBooking() {
         pix_beneficiary: res.pix_beneficiary || p.pix_beneficiary,
         hotel_phone: res.hotel_phone || p.phone,
       })
+      attempt.current = null
       trackEvent("purchase", {
-        transaction_id: res.reservation,
+        transaction_id: res.group_booking || res.reservation,
         value: res.amount_after_tax,
-        advance_due: Number(res.advance_due || 0),
-        currency: locale().currency || "INR",
-        room_type: sel?.room_type_name,
-        meal_plan: selected?.meal_plan,
+        currency: locale().currency,
         check_in_date: search.check_in_date,
         check_out_date: checkOut,
         adults: search.adults,
         children: search.children,
+        rooms: search.rooms || 1,
       })
     } catch (e) {
       setError(serverError(e))
+      setErrorRoomIndex(roomIndexFromError(e))
     } finally {
       setBusy(false)
     }
+  }
+
+  function startBooking() {
+    const multi = (search.rooms || 1) > 1
+    setBooking(multi ? selectedRooms[0]?.room_type || "multi" : selected?.room_type || null)
+    const value = multi
+      ? Object.values(selectedRooms).reduce((sum, r) => sum + (r.amount || 0), 0)
+      : selected && plansOf(results[selected.room_type]).find((pl) => pl.meal_plan === selected.meal_plan)?.amount_after_tax
+    trackEvent("begin_checkout", {
+      value,
+      currency: locale().currency,
+      check_in_date: search.check_in_date,
+      check_out_date: checkOut,
+      adults: search.adults,
+      children: search.children,
+      rooms: search.rooms || 1,
+    })
   }
 
   if (!data && catalogMode === "properties" && !loadFailed)
     return (
       <PropertyChooser
         properties={properties}
+        radii={radii}
+        search={search}
+        setSearch={setSearch}
         stayPath={`/${search.check_in_date}/${checkOut}/${search.adults}/${search.children}`}
         query={new URLSearchParams([...new URLSearchParams(location.search)].filter(([k]) => k !== "property")).toString()}
       />
@@ -1267,23 +1629,6 @@ export default function PublicBooking() {
     )
   }
 
-  function startBooking(roomTypeName: string | null) {
-    if (!roomTypeName) return
-    setBooking(roomTypeName)
-    if (sel && selPlan) {
-      trackEvent("begin_checkout", {
-        room_type: sel.room_type_name,
-        meal_plan: selPlan.meal_plan,
-        value: selPlan.amount_after_tax,
-        currency: locale().currency || "INR",
-        check_in_date: search.check_in_date,
-        check_out_date: checkOut,
-        adults: search.adults,
-        children: search.children,
-      })
-    }
-  }
-
   return (
     <div className="relative min-h-screen bg-zinc-50" style={accentVars(data?.property.brand_accent)}>
       {/* sticky header: who you are booking with, and the stay */}
@@ -1367,129 +1712,33 @@ export default function PublicBooking() {
                 </label>
                 <label className="block">
                   <span className="mb-1 block text-xs font-medium text-zinc-500">{t("Adults")}</span>
-                  <div className="flex h-10 items-stretch rounded-lg border border-zinc-200 bg-white">
-                    <button
-                      type="button"
-                      aria-label={t("Decrease adults")}
-                      disabled={search.adults <= 1}
-                      onClick={() => setSearch((s) => ({ ...s, adults: Math.max(1, s.adults - 1) }))}
-                      className="flex h-full w-10 shrink-0 items-center justify-center rounded-l-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-30 disabled:pointer-events-none transition-colors"
-                    >
-                      <Minus className="size-4" />
-                    </button>
-                    <input
-                      type="number"
-                      min={1}
-                      max={30}
-                      className="h-full min-w-0 flex-1 border-0 bg-transparent px-2 text-center text-sm text-zinc-900 focus:outline-none focus:ring-0 [-moz-appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-                      value={adultsStr !== null ? adultsStr : search.adults}
-                      onChange={(e) => {
-                        const val = e.target.value
-                        setAdultsStr(val)
-                        if (val !== "") {
-                          const n = parseInt(val, 10)
-                          if (!isNaN(n)) setSearch((s) => ({ ...s, adults: Math.max(1, Math.min(30, n)) }))
-                        }
-                      }}
-                      onBlur={() => {
-                        setAdultsStr(null)
-                        setSearch((s) => ({ ...s, adults: Math.max(1, Math.min(30, s.adults || 1)) }))
-                      }}
-                    />
-                    <button
-                      type="button"
-                      aria-label={t("Increase adults")}
-                      disabled={search.adults >= 30}
-                      onClick={() => setSearch((s) => ({ ...s, adults: Math.min(30, s.adults + 1) }))}
-                      className="flex h-full w-10 shrink-0 items-center justify-center rounded-r-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-30 disabled:pointer-events-none transition-colors"
-                    >
-                      <Plus className="size-4" />
-                    </button>
-                  </div>
+                  <CountInput
+                    min={1}
+                    max={30}
+                    inputClassName={inputCls}
+                    value={search.adults}
+                    onChange={(n) => setSearch((s) => ({ ...s, adults: n }))}
+                  />
                 </label>
                 <label className="block">
                   <span className="mb-1 block text-xs font-medium text-zinc-500">{t("Children")}</span>
-                  <div className="flex h-10 items-stretch rounded-lg border border-zinc-200 bg-white">
-                    <button
-                      type="button"
-                      aria-label={t("Decrease children")}
-                      disabled={search.children <= 0}
-                      onClick={() => setSearch((s) => ({ ...s, children: Math.max(0, s.children - 1) }))}
-                      className="flex h-full w-10 shrink-0 items-center justify-center rounded-l-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-30 disabled:pointer-events-none transition-colors"
-                    >
-                      <Minus className="size-4" />
-                    </button>
-                    <input
-                      type="number"
-                      min={0}
-                      max={20}
-                      className="h-full min-w-0 flex-1 border-0 bg-transparent px-2 text-center text-sm text-zinc-900 focus:outline-none focus:ring-0 [-moz-appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-                      value={childrenStr !== null ? childrenStr : search.children}
-                      onChange={(e) => {
-                        const val = e.target.value
-                        setChildrenStr(val)
-                        if (val !== "") {
-                          const n = parseInt(val, 10)
-                          if (!isNaN(n)) setSearch((s) => ({ ...s, children: Math.max(0, Math.min(20, n)) }))
-                        }
-                      }}
-                      onBlur={() => {
-                        setChildrenStr(null)
-                        setSearch((s) => ({ ...s, children: Math.max(0, Math.min(20, s.children || 0)) }))
-                      }}
-                    />
-                    <button
-                      type="button"
-                      aria-label={t("Increase children")}
-                      disabled={search.children >= 20}
-                      onClick={() => setSearch((s) => ({ ...s, children: Math.min(20, s.children + 1) }))}
-                      className="flex h-full w-10 shrink-0 items-center justify-center rounded-r-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-30 disabled:pointer-events-none transition-colors"
-                    >
-                      <Plus className="size-4" />
-                    </button>
-                  </div>
+                  <CountInput
+                    min={0}
+                    max={20}
+                    inputClassName={inputCls}
+                    value={search.children}
+                    onChange={(n) => setSearch((s) => ({ ...s, children: n }))}
+                  />
                 </label>
                 <label className="block">
                   <span className="mb-1 block text-xs font-medium text-zinc-500">{t("Rooms")}</span>
-                  <div className="flex h-10 items-stretch rounded-lg border border-zinc-200 bg-white">
-                    <button
-                      type="button"
-                      aria-label={t("Decrease rooms")}
-                      disabled={(search.rooms || 1) <= minRoomsNeeded}
-                      onClick={() => setSearch((s) => ({ ...s, rooms: Math.max(minRoomsNeeded, (s.rooms || 1) - 1) }))}
-                      className="flex h-full w-10 shrink-0 items-center justify-center rounded-l-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-30 disabled:pointer-events-none transition-colors"
-                    >
-                      <Minus className="size-4" />
-                    </button>
-                    <input
-                      type="number"
-                      min={minRoomsNeeded}
-                      max={10}
-                      className="h-full min-w-0 flex-1 border-0 bg-transparent px-2 text-center text-sm text-zinc-900 focus:outline-none focus:ring-0 [-moz-appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-                      value={roomsStr !== null ? roomsStr : (search.rooms || 1)}
-                      onChange={(e) => {
-                        const val = e.target.value
-                        setRoomsStr(val)
-                        if (val !== "") {
-                          const n = parseInt(val, 10)
-                          if (!isNaN(n)) setSearch((s) => ({ ...s, rooms: Math.max(minRoomsNeeded, Math.min(10, n)) }))
-                        }
-                      }}
-                      onBlur={() => {
-                        setRoomsStr(null)
-                        setSearch((s) => ({ ...s, rooms: Math.max(minRoomsNeeded, Math.min(10, s.rooms || 1)) }))
-                      }}
-                    />
-                    <button
-                      type="button"
-                      aria-label={t("Increase rooms")}
-                      disabled={(search.rooms || 1) >= 10}
-                      onClick={() => setSearch((s) => ({ ...s, rooms: Math.min(10, (s.rooms || 1) + 1) }))}
-                      className="flex h-full w-10 shrink-0 items-center justify-center rounded-r-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-30 disabled:pointer-events-none transition-colors"
-                    >
-                      <Plus className="size-4" />
-                    </button>
-                  </div>
+                  <CountInput
+                    min={minRoomsNeeded}
+                    max={10}
+                    inputClassName={inputCls}
+                    value={search.rooms || 1}
+                    onChange={(n) => setSearch((s) => ({ ...s, rooms: n }))}
+                  />
                 </label>
                 {!!p.pets_allowed && (
                   <label className="block">
@@ -1509,75 +1758,127 @@ export default function PublicBooking() {
                   </label>
                 )}
               </div>
-              {minRoomsNeeded > 1 && (
-                <p className="mt-2 text-xs font-medium text-brand-700">
+              {search.adults < (search.rooms || 1) && (
+                <p role="alert" className="mt-2 text-xs font-medium text-amber-700 bg-amber-50 p-2.5 rounded-lg border border-amber-200">
+                  {t("Each room requires at least 1 adult ({n} adults needed for {rooms} rooms).", { n: search.rooms || 1, rooms: search.rooms || 1 })}
+                </p>
+              )}
+              {minRoomsNeeded > (search.rooms || 1) && (
+                <p className="mt-2 text-xs font-medium text-amber-700">
                   {t("For this group, at least {n} rooms are required", { n: minRoomsNeeded })}
                 </p>
               )}
               {(search.rooms || 1) > 1 && (
-                <div className="mt-3 rounded-xl bg-zinc-50 p-3 text-xs border border-zinc-200">
-                  <div className="flex flex-wrap items-center justify-between gap-1 mb-2.5">
-                    <span className="font-semibold text-zinc-800 text-sm">{t("Room allocation")}:</span>
-                    <span className="text-zinc-500 text-xs">{t("Adjust adults and children per room")}</span>
-                  </div>
-                  <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                    {roomParties.map((p, idx) => (
-                      <div key={idx} className="flex items-center justify-between rounded-lg bg-white p-2.5 border border-zinc-200 shadow-sm">
-                        <span className="font-medium text-zinc-800">{t("Room {n}", { n: idx + 1 })}</span>
-                        <div className="flex items-center gap-2">
-                          <div className="flex items-center gap-1">
-                            <span className="text-zinc-500 text-[11px] font-medium">{t("Adults")}:</span>
-                            <div className="flex h-7 items-stretch rounded border border-zinc-200">
-                              <button
-                                type="button"
-                                disabled={p.adults <= 1}
-                                onClick={() => updateRoomParty(idx, p.adults - 1, p.children)}
-                                className="flex w-6 items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30"
-                              >
-                                -
-                              </button>
-                              <span className="flex w-5 items-center justify-center font-semibold text-zinc-800">{p.adults}</span>
-                              <button
-                                type="button"
-                                disabled={p.adults >= 10}
-                                onClick={() => updateRoomParty(idx, p.adults + 1, p.children)}
-                                className="flex w-6 items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30"
-                              >
-                                +
-                              </button>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1">
-                            <span className="text-zinc-500 text-[11px] font-medium">{t("Children")}:</span>
-                            <div className="flex h-7 items-stretch rounded border border-zinc-200">
-                              <button
-                                type="button"
-                                disabled={p.children <= 0}
-                                onClick={() => updateRoomParty(idx, p.adults, p.children - 1)}
-                                className="flex w-6 items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30"
-                              >
-                                -
-                              </button>
-                              <span className="flex w-5 items-center justify-center font-semibold text-zinc-800">{p.children}</span>
-                              <button
-                                type="button"
-                                disabled={p.children >= 10}
-                                onClick={() => updateRoomParty(idx, p.adults, p.children + 1)}
-                                className="flex w-6 items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30"
-                              >
-                                +
-                              </button>
-                            </div>
-                          </div>
-                        </div>
+                <div className="mt-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowCustomParties((v) => !v)}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-700 hover:text-brand-800 underline-offset-2 hover:underline"
+                  >
+                    <span>{showCustomParties ? t("Hide per-room distribution") : t("Customize per room")}</span>
+                  </button>
+                  {showCustomParties && (
+                    <div className="mt-2 rounded-xl bg-zinc-50 p-3 text-xs border border-zinc-200">
+                      <div className="flex flex-wrap items-center justify-between gap-1 mb-2.5">
+                        <span className="font-semibold text-zinc-800 text-sm">{t("Room allocation")}:</span>
+                        <span className="text-zinc-500 text-xs">{t("Adjust adults and children per room")}</span>
                       </div>
-                    ))}
-                  </div>
+                      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                        {roomParties.map((p, idx) => (
+                          <div key={idx} className="rounded-lg bg-white p-2.5 border border-zinc-200 shadow-sm space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="font-medium text-zinc-800">{t("Room {n}", { n: idx + 1 })}</span>
+                              <div className="flex items-center gap-2">
+                                <div className="flex items-center gap-1">
+                                  <span className="text-zinc-500 text-[11px] font-medium">{t("Adults")}:</span>
+                                  <div className="flex h-9 items-stretch rounded border border-zinc-200">
+                                    <button
+                                      type="button"
+                                      disabled={p.adults <= 0}
+                                      onClick={() => updateRoomParty(idx, p.adults - 1, p.children)}
+                                      className="flex min-h-[44px] min-w-[44px] items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30"
+                                    >
+                                      -
+                                    </button>
+                                    <span className="flex min-w-[20px] items-center justify-center font-semibold text-zinc-800">{p.adults}</span>
+                                    <button
+                                      type="button"
+                                      disabled={p.adults >= 10}
+                                      onClick={() => updateRoomParty(idx, p.adults + 1, p.children)}
+                                      className="flex min-h-[44px] min-w-[44px] items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1">
+                                  <span className="text-zinc-500 text-[11px] font-medium">{t("Children")}:</span>
+                                  <div className="flex h-9 items-stretch rounded border border-zinc-200">
+                                    <button
+                                      type="button"
+                                      disabled={p.children <= 0}
+                                      onClick={() => updateRoomParty(idx, p.adults, p.children - 1)}
+                                      className="flex min-h-[44px] min-w-[44px] items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30"
+                                    >
+                                      -
+                                    </button>
+                                    <span className="flex min-w-[20px] items-center justify-center font-semibold text-zinc-800">{p.children}</span>
+                                    <button
+                                      type="button"
+                                      disabled={p.children >= 10}
+                                      onClick={() => updateRoomParty(idx, p.adults, p.children + 1)}
+                                      className="flex min-h-[44px] min-w-[44px] items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                            {p.adults < 1 && (
+                              <p role="alert" className="text-[11px] font-medium text-amber-700 bg-amber-50 p-1.5 rounded border border-amber-200">
+                                {t("Each room must have at least 1 adult.")}
+                              </p>
+                            )}
+                            {p.children > 0 && (
+                              <div className="pt-2 border-t border-zinc-100">
+                                <span className="text-[11px] font-medium text-zinc-500 mb-1 block">
+                                  {t("Room {n} children ages", { n: idx + 1 })}:
+                                </span>
+                                <ChildAges
+                                  ages={sizeAges(p.child_ages || [], p.children)}
+                                  onChange={(ages) => updateRoomChildAges(idx, ages)}
+                                  selectCls={inputCls}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
-              <div className="mt-3">
-                <ChildAges ages={childAges} onChange={setChildAges} selectCls={inputCls} />
-              </div>
+              {curRooms === 1 ? (
+                <div className="mt-3">
+                  <ChildAges ages={childAges} onChange={setChildAges} selectCls={inputCls} />
+                </div>
+              ) : !showCustomParties && search.children > 0 && (
+                <div className="mt-3 space-y-2">
+                  {roomParties.map((p, idx) => p.children > 0 && (
+                    <div key={idx} className="rounded-lg bg-zinc-50 p-2.5 border border-zinc-200">
+                      <span className="text-xs font-semibold text-zinc-700 mb-1.5 block">
+                        {t("Room {n} children ages", { n: idx + 1 })}:
+                      </span>
+                      <ChildAges
+                        ages={sizeAges(p.child_ages || [], p.children)}
+                        onChange={(ages) => updateRoomChildAges(idx, ages)}
+                        selectCls={inputCls}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
               <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-end">
                 <label className="block sm:w-72">
                   <span className="mb-1 block text-xs font-medium text-zinc-500">{t("Promo code")}</span>
@@ -1598,7 +1899,11 @@ export default function PublicBooking() {
                   {tn(nights, "{n} night", "{n} nights")}
                   {minNights > 1 ? `, ${t("{n}-night minimum", { n: minNights })}` : ""}
                 </p>
-                <Button type="submit" className="justify-center gap-2 px-6 py-2.5 text-base sm:ms-auto">
+                <Button
+                  type="submit"
+                  className="justify-center gap-2 px-6 py-2.5 text-base sm:ms-auto"
+                  disabled={search.adults < (search.rooms || 1) || agesMissing}
+                >
                   <Search className="size-4" aria-hidden />
                   {t("Check availability")}
                 </Button>
@@ -1672,6 +1977,9 @@ export default function PublicBooking() {
             </h1>
             {p.description && (
               <p className="mt-3 max-w-2xl text-[15px] leading-relaxed text-zinc-600">{p.description}</p>
+            )}
+            {p.permit_id && (
+              <p className="mt-2 text-xs text-zinc-500">{t("Permit / registration ID")}: {p.permit_id}</p>
             )}
             <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
               {p.phone && (
@@ -1824,32 +2132,61 @@ export default function PublicBooking() {
                           {t("Pick a room type and rate for each room")}
                         </p>
                       </div>
-                      <Badge tone={allRoomsSelected ? "green" : "zinc"}>
-                        {selectedRoomsList.length} / {totalRooms} {t("Selected")}
-                      </Badge>
+                      <div className="flex items-center gap-2">
+                        {selectedRooms[activeRoomIndex] && totalRooms > 1 && (
+                          <button
+                            type="button"
+                            onClick={applySameForAllRooms}
+                            className="inline-flex items-center gap-1 rounded-lg border border-brand-200 bg-brand-50 px-2.5 py-1 text-xs font-semibold text-brand-700 hover:bg-brand-100 transition"
+                          >
+                            <Copy className="size-3.5" aria-hidden />
+                            <span>{t("Same for all rooms")}</span>
+                          </button>
+                        )}
+                        <Badge tone={allRoomsSelected ? "green" : "zinc"}>
+                          {selectedRoomsList.length} / {totalRooms} {t("Selected")}
+                        </Badge>
+                      </div>
                     </div>
+                    {sameRoomError && (
+                      <p role="alert" className="mb-3 text-xs font-medium text-rose-600 bg-rose-50 p-2 rounded-lg border border-rose-200">
+                        {sameRoomError}
+                      </p>
+                    )}
                     <div className="flex flex-wrap items-center gap-2">
                       {roomParties.map((party, idx) => {
                         const isSelected = !!selectedRooms[idx]
                         const isActive = activeRoomIndex === idx
+                        const sel = selectedRooms[idx]
+                        const isTabError = matchesRoomError(error, idx, sel?.room_type_name, sel?.room_type, errorRoomIndex) || party.adults < 1
                         return (
                           <button
                             key={idx}
                             type="button"
                             onClick={() => setActiveRoomIndex(idx)}
                             className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-sm font-medium transition ${
-                              isActive
+                              isTabError
+                                ? "border-rose-400 bg-rose-50 text-rose-800 ring-2 ring-rose-400/20"
+                                : isActive
                                 ? "border-brand-600 bg-brand-50 text-brand-700 ring-2 ring-brand-600/20"
                                 : isSelected
                                 ? "border-emerald-300 bg-emerald-50 text-emerald-800"
                                 : "border-zinc-200 bg-white text-zinc-700 hover:border-zinc-300"
                             }`}
                           >
-                            <span>{t("Room {n}", { n: idx + 1 })}</span>
-                            <span className="text-xs opacity-75">
-                              ({tn(party.adults, "{n} adult", "{n} adults")}{party.children > 0 ? `, ${tn(party.children, "{n} child", "{n} children")}` : ""})
+                            <span>
+                              {t("Room {n}", { n: idx + 1 })} · {party.adults} {tn(party.adults, "adult", "adults")}
+                              {party.children > 0 ? `, ${party.children} ${tn(party.children, "child", "children")}` : ""}
                             </span>
-                            {isSelected && (
+                            {sel && (
+                              <span className="text-xs font-semibold tabular-nums opacity-90">
+                                · {money(sel.amount)}
+                              </span>
+                            )}
+                            {isTabError && (
+                              <AlertCircle className="size-4 text-rose-600 shrink-0" aria-hidden />
+                            )}
+                            {!isTabError && isSelected && (
                               <Check className="size-4 text-emerald-600 shrink-0" aria-hidden />
                             )}
                           </button>
@@ -1869,69 +2206,88 @@ export default function PublicBooking() {
 
                     {/* Active room guest selector */}
                     {roomParties[activeRoomIndex] && (
-                      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-zinc-50 border border-zinc-200 p-3">
-                        <div className="flex flex-wrap items-center gap-4">
-                          <span className="text-xs font-semibold uppercase tracking-wider text-zinc-600">
-                            {t("Guests for Room {n}", { n: activeRoomIndex + 1 })}:
-                          </span>
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs text-zinc-600 font-medium">{t("Adults")}:</span>
-                            <div className="flex h-8 items-stretch rounded-lg border border-zinc-200 bg-white">
-                              <button
-                                type="button"
-                                disabled={roomParties[activeRoomIndex].adults <= 1}
-                                onClick={() => updateRoomParty(activeRoomIndex, roomParties[activeRoomIndex].adults - 1, roomParties[activeRoomIndex].children)}
-                                className="flex w-7 items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30 transition-colors"
-                              >
-                                <Minus className="size-3.5" />
-                              </button>
-                              <span className="flex w-7 items-center justify-center text-xs font-semibold text-zinc-800">
-                                {roomParties[activeRoomIndex].adults}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={roomParties[activeRoomIndex].adults >= 10}
-                                onClick={() => updateRoomParty(activeRoomIndex, roomParties[activeRoomIndex].adults + 1, roomParties[activeRoomIndex].children)}
-                                className="flex w-7 items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30 transition-colors"
-                              >
-                                <Plus className="size-3.5" />
-                              </button>
+                      <div className="mt-3.5 rounded-xl bg-zinc-50 border border-zinc-200 p-3 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex flex-wrap items-center gap-4">
+                            <span className="text-xs font-semibold uppercase tracking-wider text-zinc-600">
+                              {t("Guests for Room {n}", { n: activeRoomIndex + 1 })}:
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs text-zinc-600 font-medium">{t("Adults")}:</span>
+                              <div className="flex h-9 items-stretch rounded-lg border border-zinc-200 bg-white">
+                                <button
+                                  type="button"
+                                  disabled={roomParties[activeRoomIndex].adults <= 0}
+                                  onClick={() => updateRoomParty(activeRoomIndex, roomParties[activeRoomIndex].adults - 1, roomParties[activeRoomIndex].children)}
+                                  className="flex min-h-[44px] min-w-[44px] items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30 transition-colors"
+                                >
+                                  <Minus className="size-3.5" />
+                                </button>
+                                <span className="flex min-w-[24px] items-center justify-center text-xs font-semibold text-zinc-800">
+                                  {roomParties[activeRoomIndex].adults}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={roomParties[activeRoomIndex].adults >= 10}
+                                  onClick={() => updateRoomParty(activeRoomIndex, roomParties[activeRoomIndex].adults + 1, roomParties[activeRoomIndex].children)}
+                                  className="flex min-h-[44px] min-w-[44px] items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30 transition-colors"
+                                >
+                                  <Plus className="size-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs text-zinc-600 font-medium">{t("Children")}:</span>
+                              <div className="flex h-9 items-stretch rounded-lg border border-zinc-200 bg-white">
+                                <button
+                                  type="button"
+                                  disabled={roomParties[activeRoomIndex].children <= 0}
+                                  onClick={() => updateRoomParty(activeRoomIndex, roomParties[activeRoomIndex].adults, roomParties[activeRoomIndex].children - 1)}
+                                  className="flex min-h-[44px] min-w-[44px] items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30 transition-colors"
+                                >
+                                  <Minus className="size-3.5" />
+                                </button>
+                                <span className="flex min-w-[24px] items-center justify-center text-xs font-semibold text-zinc-800">
+                                  {roomParties[activeRoomIndex].children}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={roomParties[activeRoomIndex].children >= 10}
+                                  onClick={() => updateRoomParty(activeRoomIndex, roomParties[activeRoomIndex].adults, roomParties[activeRoomIndex].children + 1)}
+                                  className="flex min-h-[44px] min-w-[44px] items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30 transition-colors"
+                                >
+                                  <Plus className="size-3.5" />
+                                </button>
+                              </div>
                             </div>
                           </div>
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs text-zinc-600 font-medium">{t("Children")}:</span>
-                            <div className="flex h-8 items-stretch rounded-lg border border-zinc-200 bg-white">
-                              <button
-                                type="button"
-                                disabled={roomParties[activeRoomIndex].children <= 0}
-                                onClick={() => updateRoomParty(activeRoomIndex, roomParties[activeRoomIndex].adults, roomParties[activeRoomIndex].children - 1)}
-                                className="flex w-7 items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30 transition-colors"
-                              >
-                                <Minus className="size-3.5" />
-                              </button>
-                              <span className="flex w-7 items-center justify-center text-xs font-semibold text-zinc-800">
-                                {roomParties[activeRoomIndex].children}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={roomParties[activeRoomIndex].children >= 10}
-                                onClick={() => updateRoomParty(activeRoomIndex, roomParties[activeRoomIndex].adults, roomParties[activeRoomIndex].children + 1)}
-                                className="flex w-7 items-center justify-center text-zinc-500 hover:bg-zinc-100 disabled:opacity-30 transition-colors"
-                              >
-                                <Plus className="size-3.5" />
-                              </button>
-                            </div>
-                          </div>
+                          {curRooms > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => removeRoom(activeRoomIndex)}
+                              className="inline-flex items-center gap-1 text-xs text-rose-600 hover:text-rose-700 hover:underline font-medium"
+                            >
+                              <X className="size-3.5" />
+                              {t("Remove this room")}
+                            </button>
+                          )}
                         </div>
-                        {curRooms > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => removeRoom(activeRoomIndex)}
-                            className="inline-flex items-center gap-1 text-xs text-rose-600 hover:text-rose-700 hover:underline font-medium"
-                          >
-                            <X className="size-3.5" />
-                            {t("Remove this room")}
-                          </button>
+                        {roomParties[activeRoomIndex].adults < 1 && (
+                          <p role="alert" className="text-xs font-medium text-amber-700 bg-amber-50 p-2 rounded-lg border border-amber-200">
+                            {t("Each room must have at least 1 adult.")}
+                          </p>
+                        )}
+                        {roomParties[activeRoomIndex].children > 0 && (
+                          <div className="pt-2 border-t border-zinc-200/60">
+                            <span className="text-xs font-medium text-zinc-600 mb-1 block">
+                              {t("Room {n} children ages", { n: activeRoomIndex + 1 })}:
+                            </span>
+                            <ChildAges
+                              ages={sizeAges(roomParties[activeRoomIndex].child_ages || [], roomParties[activeRoomIndex].children)}
+                              onChange={(ages) => updateRoomChildAges(activeRoomIndex, ages)}
+                              selectCls={inputCls}
+                            />
+                          </div>
                         )}
                       </div>
                     )}
@@ -1947,6 +2303,12 @@ export default function PublicBooking() {
                 )}
 
                 <div className="mt-5 space-y-5">
+                  {isMulti && matchesRoomError(error, activeRoomIndex, selectedRooms[activeRoomIndex]?.room_type_name, selectedRooms[activeRoomIndex]?.room_type, errorRoomIndex) && (
+                    <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs font-medium text-rose-700 flex items-center gap-2">
+                      <AlertCircle className="size-4 shrink-0" />
+                      <span>{translate(error!)}</span>
+                    </div>
+                  )}
                   {roomsShown.length === 0 && (
                     <div className="rounded-2xl border border-dashed border-zinc-300 bg-white px-6 py-10 text-center">
                       <p className="font-medium text-zinc-800">{t("Nothing is available for these dates")}</p>
@@ -1960,12 +2322,21 @@ export default function PublicBooking() {
                     const r = results[rt.name]
                     const photos: Photo[] = imagesOf(rt.media)
                     const plans = plansOf(r).filter((pl) => mealFilter === null || pl.meal_plan === mealFilter)
-                    const reservable = canReserve(r) && !agesMissing
-                    const soldOut = r && r.rooms_left === 0
+                    const selectedInOtherRooms = isMulti
+                      ? Object.entries(selectedRooms).reduce((count, [idxStr, sel]) => {
+                          const i = Number(idxStr)
+                          return i !== activeRoomIndex && sel.room_type === rt.name ? count + 1 : count
+                        }, 0)
+                      : 0
+                    const remainingForThisRoom = Math.max(0, (r?.rooms_left ?? 0) - selectedInOtherRooms)
+                    const isExhausted = isMulti && r && r.rooms_left > 0 && remainingForThisRoom <= 0
+                    const reservable = canReserve(r) && !agesMissing && !isExhausted
+                    const soldOut = (r && r.rooms_left === 0) || isExhausted
                     const terms = cancelTerms(r)
                     return (
                       <article key={rt.name}
-                        className="overflow-hidden rounded-2xl border border-zinc-200 bg-white md:grid md:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+                        className={"overflow-hidden rounded-2xl border transition md:grid md:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] " +
+                          (isExhausted ? "border-zinc-200 bg-zinc-50/70 opacity-60" : "border-zinc-200 bg-white")}>
                         <div className="md:border-e md:border-zinc-100">
                           <PhotoStrip photos={photos} name={rt.room_type_name}
                             onOpen={(i) => setLightbox({ photos, start: i, title: rt.room_type_name })} />
@@ -2058,9 +2429,14 @@ export default function PublicBooking() {
                           ) : (
                             <>
                               <div className="mb-3 flex flex-wrap items-center gap-2">
-                                {r.rooms_left <= 3 && (
+                                {isExhausted && (
+                                  <Badge tone="zinc">
+                                    {t("Selected in other rooms (sold out)")}
+                                  </Badge>
+                                )}
+                                {!isExhausted && remainingForThisRoom > 0 && remainingForThisRoom <= 3 && (
                                   <Badge tone="rose">
-                                    {tn(r.rooms_left, "Only {n} room left for these dates", "Only {n} rooms left for these dates")}
+                                    {tn(remainingForThisRoom, "Only {n} room left for these dates", "Only {n} rooms left for these dates")}
                                   </Badge>
                                 )}
                                 <StayNotice row={r} />
@@ -2341,7 +2717,7 @@ export default function PublicBooking() {
                     <Button
                       className="mt-5 w-full justify-center py-2.5 text-base"
                       disabled={isMulti && !allRoomsSelected}
-                      onClick={() => startBooking(isMulti ? selectedRooms[0]?.room_type || "multi" : sel?.name || null)}
+                      onClick={() => startBooking()}
                     >
                       {isMulti && !allRoomsSelected
                         ? t("Please select all {n} rooms to continue", { n: totalRooms })
@@ -2361,17 +2737,35 @@ export default function PublicBooking() {
         </div>
       </main>
 
-      {/* booking summary: a bottom bar on phones and tablets */}
+      {/* booking summary: sticky bottom bar */}
       {hasSummary && !booking && (
-        <div className="fixed inset-x-0 bottom-0 z-30 border-t border-zinc-200 bg-white/95 px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] shadow-[0_-4px_16px_rgba(0,0,0,0.06)] backdrop-blur lg:hidden">
+        <div className="fixed inset-x-0 bottom-0 z-30 border-t border-zinc-200 bg-white/95 px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] shadow-[0_-4px_16px_rgba(0,0,0,0.06)] backdrop-blur">
           <div className="mx-auto flex max-w-6xl items-center gap-4">
-            <div className="min-w-0 flex-1">{summary(true)}</div>
+            <div className="min-w-0 flex-1">
+              {isMulti ? (
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <span className="font-semibold text-zinc-900">
+                    {totalRooms} {tn(totalRooms, "room", "rooms")} · {money(multiTotal)} {t("total")}
+                    {multiAdvance > 0 && (
+                      <span className="text-zinc-600 font-normal">
+                        {" "}· {t("{amount} due now", { amount: money(multiAdvance) })}
+                      </span>
+                    )}
+                  </span>
+                  <span className="text-xs text-zinc-500">
+                    ({selectedRoomsList.length}/{totalRooms} {t("selected")})
+                  </span>
+                </div>
+              ) : (
+                summary(true)
+              )}
+            </div>
             <Button
               className="shrink-0 px-6 py-2.5 text-base"
               disabled={isMulti && !allRoomsSelected}
-              onClick={() => startBooking(isMulti ? selectedRooms[0]?.room_type || "multi" : sel?.name || null)}
+              onClick={() => startBooking()}
             >
-              {t("Continue")}
+              {allRoomsSelected || !isMulti ? t("Continue") : t("Select all {n} rooms", { n: totalRooms })}
             </Button>
           </div>
         </div>
@@ -2424,8 +2818,24 @@ export default function PublicBooking() {
               <div className="mx-auto flex size-14 items-center justify-center rounded-full bg-brand-50">
                 <Check className="size-7 text-brand-700" aria-hidden />
               </div>
-              <p className="mt-4 text-sm text-zinc-500">{t("Booking number")}</p>
-              <p className="text-2xl font-semibold tracking-tight text-zinc-900">{done.reservation}</p>
+              <p className="mt-4 text-sm text-zinc-500">{t("Booking reference")}</p>
+              <p className="text-2xl font-semibold tracking-tight text-zinc-900">{done.group_booking || done.reservation}</p>
+              {isMulti && done.reservations && done.reservations.length > 0 && (
+                <div className="mt-4 rounded-xl bg-zinc-50 p-3.5 text-start text-xs border border-zinc-200">
+                  <p className="font-semibold text-zinc-700 mb-1.5">{t("Reserved rooms")}:</p>
+                  <ul className="space-y-1.5 text-zinc-600">
+                    {selectedRoomsList.map(([idx, r]) => {
+                      const resId = done.reservations?.[Number(idx)]
+                      return (
+                        <li key={idx} className="flex justify-between items-center py-0.5">
+                          <span>{t("Room {n}", { n: Number(idx) + 1 })}: {r.room_type_name} ({mealLabel(r.meal_plan)})</span>
+                          {resId && <span className="font-mono text-zinc-500 bg-white px-2 py-0.5 rounded border border-zinc-200">{resId}</span>}
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </div>
+              )}
               <dl className="mt-6 divide-y divide-zinc-100 rounded-2xl border border-zinc-200 px-5 text-start text-sm">
                 <div className="flex justify-between gap-4 py-3">
                   <dt className="text-zinc-500">{isStr ? t("Listing") : (isMulti ? t("Rooms") : t("Room"))}</dt>
@@ -2487,7 +2897,7 @@ export default function PublicBooking() {
                     <div className="mt-3 pt-3 border-t border-teal-100 flex flex-col sm:flex-row items-center justify-between gap-2">
                       <span className="text-xs text-zinc-600">{t("Após o pagamento, envie o comprovante:")}</span>
                       <a
-                        href={`https://wa.me/${(done.hotel_phone || p.phone || "").replace(/\D/g, "")}?text=${encodeURIComponent(`Olá! Fiz a reserva ${done.reservation} para ${form.guest_name}. Segue o comprovante do PIX de adiantamento no valor de ${money(done.advance_due)}.`)}`}
+                        href={`https://wa.me/${(done.hotel_phone || p.phone || "").replace(/\D/g, "")}?text=${encodeURIComponent(`Olá! Fiz a reserva ${done.group_booking || (done.reservations && done.reservations.length > 1 ? done.reservations.join(", ") : done.reservation)} para ${form.guest_name}. Segue o comprovante do PIX de adiantamento no valor de ${money(done.advance_due)}.`)}`}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 transition"
@@ -2511,34 +2921,76 @@ export default function PublicBooking() {
           ) : (
             <div className="space-y-6">
               {/* what they are booking */}
-              <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-zinc-50 p-4">
-                <div className="flex min-w-0 items-center gap-3">
-                  {sel && imagesOf(sel.media)[0] && (
-                    <img src={imagesOf(sel.media)[0].url} alt="" className="size-14 shrink-0 rounded-lg object-cover" />
-                  )}
-                  <div className="min-w-0 text-sm">
-                    <p className="font-semibold text-zinc-900">
-                      {isMulti
-                        ? selectedRoomsList.map(([idx, r]) => `${t("Room {n}", { n: Number(idx) + 1 })}: ${r.room_type_name}`).join(", ")
-                        : sel?.room_type_name
-                      }
-                    </p>
-                    <p className="text-zinc-500">
-                      {fmtDay(search.check_in_date)} {t("to")} {fmtDay(checkOut)}, {guestsLabel}
-                    </p>
-                    {selTerms && <p className={selTerms.free ? "text-brand-700" : "text-zinc-500"}>{selTerms.text}</p>}
+              {isMulti ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs text-zinc-500 font-medium px-1">
+                    <span>{t("Rooms selected ({n})", { n: selectedRoomsList.length })}</span>
+                    <span>{fmtDay(search.check_in_date)} {t("to")} {fmtDay(checkOut)}</span>
+                  </div>
+                  {selectedRoomsList.map(([idx, r]) => {
+                    const roomNum = Number(idx) + 1
+                    const isRoomError = matchesRoomError(error, Number(idx), r.room_type_name, r.room_type, errorRoomIndex)
+                    return (
+                      <div
+                        key={idx}
+                        className={`rounded-xl p-3 border transition-colors ${
+                          isRoomError ? "border-rose-300 bg-rose-50" : "border-zinc-200 bg-zinc-50"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-sm">
+                          <div>
+                            <span className="font-semibold text-zinc-900">
+                              {t("Room {n}", { n: roomNum })}: {r.room_type_name}
+                            </span>
+                            <span className="ml-2 text-zinc-500">
+                              ({mealLabel(r.meal_plan)})
+                            </span>
+                          </div>
+                          <span className="font-semibold text-zinc-900 tabular-nums">
+                            {money(r.amount)}
+                          </span>
+                        </div>
+                        {isRoomError && (
+                          <div role="alert" className="mt-2 text-xs font-medium text-rose-700 flex items-center gap-1.5">
+                            <AlertCircle className="size-4 shrink-0" />
+                            <span>{translate(error!)}</span>
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                  <div className="flex justify-between items-center px-1 pt-1">
+                    <span className="text-xs text-zinc-500">{t("Taxes and fees included")}</span>
+                    <span className="text-lg font-bold text-zinc-900 tabular-nums">{money(multiTotal)}</span>
                   </div>
                 </div>
-                <div className="text-end">
-                  {!isMulti && selPlan?.list_amount && selPlan.list_amount > selPlan.amount_after_tax && (
-                    <p className="text-sm text-zinc-400 line-through tabular-nums">{money(selPlan.list_amount)}</p>
-                  )}
-                  <p className="text-xl font-semibold tabular-nums text-zinc-900">
-                    {money(isMulti ? multiTotal : (selPlan?.amount_after_tax || 0))}
-                  </p>
-                  <p className="text-xs text-zinc-500">{t("Taxes and fees included")}</p>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-zinc-50 p-4">
+                  <div className="flex min-w-0 items-center gap-3">
+                    {sel && imagesOf(sel.media)[0] && (
+                      <img src={imagesOf(sel.media)[0].url} alt="" className="size-14 shrink-0 rounded-lg object-cover" />
+                    )}
+                    <div className="min-w-0 text-sm">
+                      <p className="font-semibold text-zinc-900">
+                        {sel?.room_type_name}
+                      </p>
+                      <p className="text-zinc-500">
+                        {fmtDay(search.check_in_date)} {t("to")} {fmtDay(checkOut)}, {guestsLabel}
+                      </p>
+                      {selTerms && <p className={selTerms.free ? "text-brand-700" : "text-zinc-500"}>{selTerms.text}</p>}
+                    </div>
+                  </div>
+                  <div className="text-end">
+                    {selPlan?.list_amount && selPlan.list_amount > selPlan.amount_after_tax && (
+                      <p className="text-sm text-zinc-400 line-through tabular-nums">{money(selPlan.list_amount)}</p>
+                    )}
+                    <p className="text-xl font-semibold tabular-nums text-zinc-900">
+                      {money(selPlan?.amount_after_tax || 0)}
+                    </p>
+                    <p className="text-xs text-zinc-500">{t("Taxes and fees included")}</p>
+                  </div>
                 </div>
-              </div>
+              )}
 
               <fieldset className="grid gap-4 sm:grid-cols-2">
                 <legend className="mb-3 text-base font-semibold text-zinc-900">{t("Your details")}</legend>
@@ -2592,7 +3044,7 @@ export default function PublicBooking() {
                               )}
                             </div>
                             <div className="truncate text-xs text-zinc-500">
-                              {money(exp.price)}
+                              {money(exp.levy_gross ?? exp.price)}
                               {exp.duration ? `, ${exp.duration}` : ""}
                             </div>
                           </div>
@@ -2622,7 +3074,7 @@ export default function PublicBooking() {
                     })}
                   </div>
                   {(() => {
-                    const addonTotal = data.experiences.reduce((s, e) => s + (addons[e.name] || 0) * e.price, 0)
+                    const addonTotal = data.experiences.reduce((s, e) => s + (addons[e.name] || 0) * (e.levy_gross ?? e.price), 0)
                     return addonTotal > 0 ? (
                       <p className="mt-2 text-end text-xs text-zinc-500">
                         {t("Experiences: +{amount} · added to your bill at the hotel", { amount: money(addonTotal) })}
@@ -2694,14 +3146,19 @@ export default function PublicBooking() {
                 </label>
               </div>
 
-              {error && (
-                <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
-                  {translate(error)}
+              {error && (!isMulti || !selectedRoomsList.some(([idx, r]) => matchesRoomError(error, Number(idx), r.room_type_name, r.room_type, errorRoomIndex))) && (
+                <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700 flex items-center gap-2">
+                  <AlertCircle className="size-4 shrink-0" />
+                  <span>{translate(error)}</span>
                 </div>
               )}
             </div>
           )}
         </Sheet>
+      )}
+      {property && (
+        <TrackingConsent key={property} property={property}
+          ga4={data.property.ga4_measurement_id} pixel={data.property.meta_pixel_id} />
       )}
     </div>
   )

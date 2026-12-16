@@ -42,6 +42,8 @@ jobs:
         run: |
           npm ci
           npm run i18n:check
+          npm run languages:check
+          npm run guest-count:check
           npm run build
 
       - name: Verificar referencia de assets de producción
@@ -57,7 +59,8 @@ jobs:
       - name: Verificar sintaxis Python e integridad de DocTypes
         run: |
           python3 -c "import ast, glob, sys; [ast.parse(open(f).read()) for f in glob.glob('kamra/**/*.py', recursive=True)]"
-          echo "✅ Todos los módulos Python de Kamra/UnitHOS compilan sin errores."
+          python3 -m unittest scripts/test_contract_check.py kamra.tests.test_ui_language_logic
+          echo "✅ Todos los módulos Python y contratos de Kamra/UnitHOS validan sin errores."
 
   # ==============================================================================
   # 🚀 ETAPA 2: DESPLIEGUE CONTINUO EN EL SERVIDOR (CD - FRAPPE ENGINE)
@@ -91,27 +94,8 @@ jobs:
 
             cd /opt/kamra
 
-            echo "🔄 1. Actualizando repositorio en backend..."
-            sudo docker compose -p kamra exec -T backend bash -c "git config --global --add safe.directory /home/frappe/frappe-bench/apps/kamra 2>/dev/null || true; cd /home/frappe/frappe-bench/apps/kamra && git fetch origin unithos-pms && git checkout -f unithos-pms && git reset --hard origin/unithos-pms"
-
-            echo "🎨 2. Compilando frontend (Vite)..."
-            sudo docker compose -p kamra exec -T -u frappe backend bash -c "cd /home/frappe/frappe-bench/apps/kamra/frontend && npm run build"
-
-            echo "📦 3. Sincronizando assets estáticos..."
-            sudo rm -rf /tmp/kamra_frontend
-            sudo docker cp kamra-backend-1:/home/frappe/frappe-bench/apps/kamra/kamra/public/frontend /tmp/kamra_frontend
-            sudo docker cp /tmp/kamra_frontend/. kamra-frontend-1:/home/frappe/frappe-bench/apps/kamra/kamra/public/frontend/
-            sudo rm -rf /tmp/kamra_frontend
-            sudo docker exec kamra-frontend-1 nginx -s reload || true
-
-            echo "⚡ 4. Migrando bases de datos..."
-            sudo docker compose -p kamra exec -T backend bench --site all migrate
-
-            echo "🧹 5. Limpiando caché Redis..."
-            sudo docker compose -p kamra exec -T backend bench --site all clear-cache
-
-            echo "🔄 6. Reiniciando backend y workers..."
-            sudo docker compose -p kamra restart backend scheduler queue-short queue-long
+            echo "🔄 1. Actualizando imagen Docker, backups y migraciones via install.sh update..."
+            sudo /opt/kamra/install.sh update
 
             echo "=========================================================="
             echo "✅ DESPLIEGUE DE UNITHOS PMS Y FRAPPE FINALIZADO CON ÉXITO"

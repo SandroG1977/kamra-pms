@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react"
 import { call, getCurrentProperty } from "../lib/api"
 import { InfoTip } from "./InfoTip"
-import { cur, moneyDigits, moneyLocale } from "../lib/money"
-import { isOverride, maxPriceDigits, parsePrice, splitRoomTotal } from "../lib/nightPrices"
-import { useT, t as translate } from "../lib/i18n"
+import { cur, moneyDigits, moneyLocale, fmtAmount } from "../lib/money"
+import { isOverride, maxPriceDigits, nightLabel, parsePrice, splitRoomTotal } from "../lib/nightPrices"
+import { useT, t as translate, uiDateLocale } from "../lib/i18n"
 import { cn } from "../lib/utils"
 
 
-const n0 = (n: number) => Number(n ?? 0).toLocaleString(moneyLocale(), { maximumFractionDigits: 0 })
+const n0 = (n: number) => fmtAmount(n ?? 0)
 
 export interface Restriction {
   name: string
@@ -17,6 +17,12 @@ export interface Restriction {
   closed_to_arrival: boolean
   closed_to_departure: boolean
   stop_sell: boolean
+  /** no booking this many hours before check-in on the arrival date */
+  cut_off_hours?: number
+  /** no booking more than this many days before arrival */
+  max_advance_days?: number
+  /** set for this one night in the Rate calendar */
+  calendar?: boolean
 }
 
 export interface NightRate {
@@ -26,9 +32,17 @@ export interface NightRate {
   bar: number
   after_season: number
   rate: number
-  season: { label: string; change: string } | null
+  season: { label: string; change: string; type?: string; value?: number } | null
   demand: { premium_pct: number; min_rate: number; from_occupancy: number } | null
+  /** the busy-house rule a percentage season on this night would meet */
+  busy_house?: { premium_pct: number; min_rate: number } | null
   occupancy: number
+  /** set in the Rate calendar: a typed (final) price, or a percentage season */
+  calendar_price?: boolean
+  /** a Holiday Package covers this date: a stay it prices keeps the package price */
+  package?: { label: string } | null
+  /** occupancy prices set for this night only (rate calendar only) */
+  occupancy_prices?: { single_occupancy_price?: number; extra_adult_price?: number }
 }
 
 interface PlanRow {
@@ -39,11 +53,13 @@ interface PlanRow {
   vs_plain: number
   /** why this stay can't be booked on the plan (a Rate Restriction) */
   restriction?: string | null
+  /** a cut-off or max advance the desk may book past */
+  warning?: string | null
 }
 
 interface Options {
   nights: NightRate[]
-  plain: { room_total: number; amount_after_tax: number; restriction?: string | null }
+  plain: { room_total: number; amount_after_tax: number; restriction?: string | null; warning?: string | null }
   plans: PlanRow[]
   voucher: { code: string; valid: boolean; discount?: number; kind?: string; value?: number; reason?: string } | null
   /** the figures above (and a typed night price) include tax */
@@ -69,6 +85,10 @@ export function RateOptions({
   onNightPrices,
   canSetPrice,
   lockedNote,
+  showPlans = true,
+  copyFrom,
+  showNote = true,
+  plansLocked = false,
 }: {
   roomType: string
   checkIn: string
@@ -86,6 +106,14 @@ export function RateOptions({
   canSetPrice: boolean
   /** why the prices cannot be typed, when it is not a missing right */
   lockedNote?: string
+  /** list the rate plans (a booking's main room); an added room has none of its own */
+  showPlans?: boolean
+  /** the first room's hand-set nights (date -> price): an added room can take the same prices */
+  copyFrom?: Record<string, number>
+  /** say that hand-set prices cannot be combined with a rate plan or a voucher (the booking says it once) */
+  showNote?: boolean
+  /** another room of this booking has hand-set prices, so no rate plan can be picked */
+  plansLocked?: boolean
 }) {
   const { t } = useT()
   const [data, setData] = useState<Options | null>(null)
@@ -167,6 +195,16 @@ export function RateOptions({
     })
     onNightPrices(next)
   }
+  /** the first room's hand-set prices on the nights this room is quoted for; a night
+   *  already at this room's rate is not an override */
+  const copyable = copyFrom
+    ? data.nights.filter((x) => copyFrom[x.date] !== undefined && isOverride(copyFrom[x.date], x.rate, digits))
+    : []
+  function copyFirstRoom() {
+    if (!copyFrom) return
+    setDrafts({})
+    onNightPrices(Object.fromEntries(copyable.map((x) => [x.date, copyFrom[x.date]])))
+  }
   function onNightKey(e: React.KeyboardEvent<HTMLInputElement>, i: number, x: NightRate) {
     if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       const other = data?.nights[i + (e.key === "ArrowUp" ? -1 : 1)]
@@ -213,6 +251,16 @@ export function RateOptions({
             />
           </span>
           <span className="text-xs text-zinc-400">{basis}</span>
+          {copyFrom && Object.keys(copyFrom).length > 0 && (
+            <button
+              type="button"
+              className="text-xs text-brand-700 underline disabled:text-zinc-400 disabled:no-underline"
+              disabled={copyable.length === 0}
+              onClick={copyFirstRoom}
+            >
+              {t("Same as room 1")}
+            </button>
+          )}
         </div>
       )}
       {!canSetPrice && lockedNote && <p className="text-xs text-zinc-400">{lockedNote}</p>}
@@ -229,7 +277,7 @@ export function RateOptions({
                 typed && "-mx-2 rounded-md bg-brand-50 px-2",
               )}
             >
-              <span className="w-24 text-zinc-500">{x.date.slice(5)}</span>
+              <span className="w-28 shrink-0 text-zinc-500">{nightLabel(x.date, uiDateLocale(moneyLocale()))}</span>
               {canSetPrice ? (
                 <span className="inline-flex items-center gap-1">
                   <span className="text-zinc-500">{cur()}</span>
@@ -238,7 +286,7 @@ export function RateOptions({
                       inputs.current[x.date] = el
                     }}
                     inputMode="decimal"
-                    aria-label={t("Price for {d}", { d: x.date })}
+                    aria-label={t("Price for {d}", { d: nightLabel(x.date, uiDateLocale(moneyLocale())) })}
                     aria-invalid={bad}
                     className={cn(
                       "w-28 rounded-md border px-2 py-1 text-right font-medium tabular-nums",
@@ -299,7 +347,7 @@ export function RateOptions({
           {t("Type a price to set a night by hand. Up and down arrows move between nights; Alt+Backspace returns a night to BAR.")}
         </p>
       )}
-      {hasTyped && (
+      {showNote && hasTyped && (
         <p className="text-xs text-zinc-500">
           {t("Prices set by hand cannot be combined with a rate plan or a voucher.")}
         </p>
@@ -308,7 +356,7 @@ export function RateOptions({
         <p className="text-xs text-zinc-400">{t("No season or demand rule applies: every night is at BAR.")}</p>
       )}
 
-      {data.plans.length > 0 && (
+      {showPlans && data.plans.length > 0 && (
         <div>
           <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-zinc-500">{t("Rate plans")}</p>
           <div className="space-y-1">
@@ -327,12 +375,13 @@ export function RateOptions({
               </span>
             </button>
             {data.plain.restriction && <p className="px-1 text-xs text-rose-700">{translate(data.plain.restriction)}</p>}
+            {data.plain.warning && <p className="px-1 text-xs text-amber-700">{translate(data.plain.warning)}</p>}
             {data.plans.map((p) => (
               <button
                 key={p.name}
                 type="button"
                 onClick={() => onPickPlan(p.name)}
-                disabled={hasTyped || !!p.restriction}
+                disabled={hasTyped || plansLocked || !!p.restriction}
                 title={p.restriction ? translate(p.restriction) : undefined}
                 className={cn(
                   "flex w-full items-center justify-between rounded-lg border px-3 py-1.5 text-sm disabled:cursor-not-allowed disabled:opacity-50",
@@ -343,6 +392,7 @@ export function RateOptions({
                   {p.label}
                   {p.code ? <span className="ms-1 text-xs text-zinc-400">{p.code}</span> : null}
                   {p.restriction ? <span className="block text-start text-xs text-rose-700">{translate(p.restriction)}</span> : null}
+                  {p.warning ? <span className="block text-start text-xs text-amber-700">{translate(p.warning)}</span> : null}
                 </span>
                 <span className="tabular-nums">
                   {cur()}

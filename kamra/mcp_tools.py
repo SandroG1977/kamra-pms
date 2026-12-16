@@ -2,7 +2,7 @@
 
 Each tool wraps a governed Kamra API endpoint. Money and availability stay
 in the PMS; the model only calls these tools. Visibility is the intersection
-of (1) the signed-in user's Frappe roles via `require_roles` / `_kamra_roles`
+of (1) the signed-in user's Frappe permissions via `require_perm` / `_kamra_perm`
 and (2) the property's `enabled_modules` (tool `module` must be on).
 """
 
@@ -29,6 +29,8 @@ GROUP_MODULE: dict[str, str | None] = {
 	"F&B": "fnb",
 	"Laundry": "fnb",
 	"Channels": "booking-engine",
+	# the built-in engines' recommendations (kamra.engines): any module
+	"Agents": None,
 }
 
 
@@ -83,6 +85,19 @@ IDEMPOTENCY_KEY_PARAM = _p(
 	f"and party size) made in the last {AGENT_DUPLICATE_WINDOW_MINUTES} "
 	"minutes is returned instead of booking twice; pass a new key to book a "
 	"second identical room on purpose.",
+)
+
+CARD_NETWORK_PARAM = _p(
+	"string",
+	description="For a Card payment: the card network from the card machine slip "
+	"(Visa, Mastercard, RuPay, American Express, Diners Club, Discover, JCB, "
+	"UnionPay, Maestro, Mir, Elo or Other). Ask staff for it; leave it out for "
+	"any other mode.",
+)
+CARD_LAST4_PARAM = _p(
+	"string",
+	description="Optional: the last 4 digits of the card, digits only. Never "
+	"send a full card number.",
 )
 
 PAYMENT_KEY_PARAM = _p(
@@ -268,16 +283,20 @@ TOOLS: tuple[ToolSpec, ...] = (
 		"api.cancel_reservation",
 		"""Cancel a confirmed booking. The property's cancellation policy
 		applies automatically - free outside the window, else the configured
-		fee posts to the folio. Returns a cancellation number - always give
+		fee posts to the folio. A held or pending-payment booking (advance
+		never paid) is released at no fee. Returns a cancellation number - always give
 		it to the guest. Reasons: Guest request, Change of plans, Duplicate
 		booking, Payment failed, Weather / travel disruption, Booked
 		elsewhere, Other. Only waive the fee when a manager authorizes it;
-		the waiver is logged.""",
+		the waiver is logged. fee_option picks the charge explicitly:
+		policy (default), one_night (the booked first night) or none (the
+		same as waive_fee) - only leave the policy when the user says so.""",
 		{
 			"reservation": _p("string"),
 			"reason": _p("string"),
 			"note": _p("string"),
 			"waive_fee": _p("boolean"),
+			"fee_option": _p("string", enum=["policy", "one_night", "none"]),
 		},
 		required=("reservation",),
 		mutating=True,
@@ -452,7 +471,9 @@ TOOLS: tuple[ToolSpec, ...] = (
 		"api.check_in",
 		"""Check a guest in (opens their folio, marks the room occupied).
 		Refused while a required check-in step is open; call
-		check_in_readiness first and tell the desk what is missing.""",
+		check_in_readiness first and tell the desk what is missing.
+		Also refused while the night audit is overdue: tell the desk to
+		close the day in End of Day or have a supervisor approve it there.""",
 		{"reservation": _p("string"), "room": _p("string")},
 		required=("reservation",),
 		mutating=True,
@@ -480,8 +501,12 @@ TOOLS: tuple[ToolSpec, ...] = (
 		control: over the credit limit or with overdue bills it either warns
 		(credit_warnings in the result) or is refused with CREDIT_BLOCKED and
 		the reason. An agent can never override a credit block - tell the
-		user; Finance or a Hotel Admin can override it at the desk. Confirm
-		with the user first.
+		user; Finance or a Hotel Admin can override it at the desk. The last
+		room of a group in house is also refused while the group bill has a
+		balance (checkout_context shows `group_bill`): collect it on the
+		group bill first. An agent can never let a group leave unpaid either
+		- tell the user; a Hotel Admin can at the desk. Confirm with the user
+		first.
 
 		Leaving before the booked date (checkout_context shows
 		`early_departure`): call early_departure first so the stay is
@@ -506,6 +531,18 @@ TOOLS: tuple[ToolSpec, ...] = (
 		and amounts first. Confirm with the user first.""",
 		{"reservation": _p("string"), "reason": _p("string")},
 		required=("reservation", "reason"),
+		mutating=True,
+	),
+	_t(
+		"request_room_check",
+		"room_assets.request_room_check",
+		"""Ask housekeeping to count a room's items before the guest checks out.
+		It shows on the housekeeping phone as a task; asking again keeps the one
+		task. Use it when checkout_context shows `room_check` or check_out is
+		refused for it, then tell the user and check out once the count is saved.
+		An agent can never skip the check.""",
+		{"reservation": _p("string")},
+		required=("reservation",),
 		mutating=True,
 	),
 	_t(
@@ -748,6 +785,24 @@ TOOLS: tuple[ToolSpec, ...] = (
 		group="Housekeeping",
 	),
 	_t(
+		"hk_bulk_update",
+		"api.hk_bulk_update",
+		"""Change many rooms at once. action: status (set every room to
+		status: Clean, Dirty, Inspected, Ready or Out of Order), assign (hand
+		each room's open housekeeping task to user) or unassign (clear who
+		has it). Each room is checked like the single-room tool; the result
+		lists the rooms done and, per room, why any were refused.""",
+		{
+			"rooms": _p("array", items=_p("string")),
+			"action": _p("string", enum=["status", "assign", "unassign"]),
+			"status": _p("string"),
+			"user": _p("string"),
+		},
+		required=("rooms", "action"),
+		mutating=True,
+		group="Housekeeping",
+	),
+	_t(
 		"hk_post_consumable",
 		"api.hk_post_consumable",
 		"""Housekeeping posts Minibar or Laundry found in a room onto the
@@ -864,6 +919,13 @@ TOOLS: tuple[ToolSpec, ...] = (
 			               "foreign money received. Leave out for the "
 			               "hotel's own currency."),
 			"idempotency_key": PAYMENT_KEY_PARAM,
+			"card_network": CARD_NETWORK_PARAM,
+			"card_last4": CARD_LAST4_PARAM,
+			"overseas_card": _p("integer", description="Optional: 1 when staff say "
+			                    "the card was issued overseas (Card mode, kind Payment). The "
+			                    "PMS adds the property's card surcharge as its own "
+			                    "line and records amount + surcharge. Never work the "
+			                    "surcharge out yourself."),
 		},
 		required=("folio", "mode", "amount"),
 		mutating=True,
@@ -1141,9 +1203,10 @@ TOOLS: tuple[ToolSpec, ...] = (
 		"api.set_room_rate",
 		"""Set the nightly rate for a room type over a date range (optionally
 		restricted to specific days_of_week). Bounded by the owner's rate
-		guardrails - the PMS rejects rates outside the floor/ceiling. Upserts
-		any existing active rate rule matching the exact same room type, date
-		range, and weekday set instead of creating duplicates. Always give a
+		guardrails - the PMS rejects rates outside the floor/ceiling. Updates
+		the rule this tool set earlier for the exact same room type, date
+		range, and weekday set instead of creating duplicates; a season the
+		owner made by hand is never changed. Always give a
 		reason (it goes in the audit trail).""",
 		{
 			"room_type": ROOM_TYPE_PARAM,
@@ -1162,12 +1225,45 @@ TOOLS: tuple[ToolSpec, ...] = (
 		group="Revenue",
 	),
 	_t(
+		"bulk_update_rates",
+		"rates.bulk_update",
+		"""Set prices and stay restrictions for many room types and date
+		ranges in one call, as the Rate calendar and the Stay restrictions
+		screen do. Each row: room_type, start_date, end_date, optional
+		days_of_week, then price (the night's price), percent (of the base
+		price) or clear_price (back to the rate card), and/or min_nights,
+		max_nights, closed_to_arrival, closed_to_departure, stop_sell (closes
+		the nights for sale) with an optional rate_plan. Rates must fit the
+		owner's rate guardrails and the busy-house minimum; at most 400 priced
+		nights a call. All rows are saved or none: ok=false lists every bad
+		row in errors. Pass dry_run=true to check without saving.""",
+		{
+			"rows": _p("array", items=_p("object")),
+			"dry_run": _p("boolean"),
+		},
+		required=("rows",),
+		property=True,
+		mutating=True,
+		bools=("dry_run",),
+		group="Revenue",
+	),
+	_t(
+		"channel_sync_issues",
+		"channel_manager.sync_issues",
+		"""Channel manager sync errors and warnings per connection over the
+		last days (default 7, at most 30): failed pushes, changes the
+		provider rejected, retries, rate-limit pauses and missing room
+		mappings. Read-only.""",
+		{"days": _p("integer")},
+		property=True,
+		group="Revenue",
+	),
+	_t(
 		"list_hurdle_rates",
 		"api.hurdle_rates",
-		"""List active demand-based pricing / hurdle rate tiers (Preços à procura
-		/ taxas mínimas) for this property: occupancy_from (%), room_type (null
-		means all room types), premium_pct (% surcharge), and min_rate (hurdle
-		floor).""",
+		"""List active demand-based pricing / hurdle rate tiers for this
+		property: occupancy_from (%), room_type (null means all room types),
+		premium_pct (% surcharge), and min_rate (hurdle floor).""",
 		{},
 		property=True,
 		mutating=False,
@@ -1176,12 +1272,12 @@ TOOLS: tuple[ToolSpec, ...] = (
 	_t(
 		"save_hurdle_rate",
 		"api.save_hurdle_rate",
-		"""Create or update a demand-based pricing / hurdle rate tier (Preços à
-		procura / taxas mínimas). When forecast occupancy reaches occupancy_from
-		(0-100%), quotes automatically add premium_pct (%) and enforce min_rate
-		as a floor. Omit room_type (or pass null) to apply to all room types.
-		Upserts any existing active tier with the same room_type and
-		occupancy_from threshold instead of creating duplicates.""",
+		"""Create or update a demand-based pricing / hurdle rate tier. When
+		forecast occupancy reaches occupancy_from (0-100%), quotes
+		automatically add premium_pct (%) and enforce min_rate as a floor.
+		Omit room_type (or pass null) to apply to all room types. Upserts any
+		existing active tier with the same room_type and occupancy_from
+		threshold instead of creating duplicates.""",
 		{
 			"occupancy_from": _p("number", description="Occupancy threshold percentage (0-100), e.g. 90 for >= 90% occupancy."),
 			"premium_pct": _p("number", description="Percentage premium added to rates when threshold is reached (e.g. 15 for +15%)."),
@@ -1211,8 +1307,8 @@ TOOLS: tuple[ToolSpec, ...] = (
 	_t(
 		"list_holiday_packages",
 		"api.list_holiday_packages",
-		"""List all Holiday Packages (closed holiday packages like Réveillon,
-		Carnaval, Páscoa) configured for this property, including package IDs,
+		"""List all Holiday Packages (closed holiday packages like Reveillon,
+		Carnaval, Pascoa) configured for this property, including package IDs,
 		dates, package_nights, and tiered occupancy rates (price_1_pax through
 		price_5_pax, extra_adult_price, child_price).""",
 		{
@@ -1225,7 +1321,7 @@ TOOLS: tuple[ToolSpec, ...] = (
 	_t(
 		"create_holiday_package",
 		"api.create_holiday_package",
-		"""Create a new Holiday Package (e.g. Semana Santa, Carnaval, Réveillon)
+		"""Create a new Holiday Package (e.g. Semana Santa, Carnaval, Reveillon)
 		for this property with date range, duration (package_nights), and
 		tiered occupancy pricing (price_2_pax required as base rate). If an active
 		package with the same name already exists and allow_duplicate_name is
@@ -1233,16 +1329,16 @@ TOOLS: tuple[ToolSpec, ...] = (
 		the caller can ask the user whether to edit (update_holiday_package) or
 		create a new one (allow_duplicate_name=true). Rejects exact duplicates.""",
 		{
-			"package_name": _p("string", description="Holiday Package name (e.g. Semana Santa, Carnaval, Réveillon)."),
+			"package_name": _p("string", description="Holiday Package name (e.g. Semana Santa, Carnaval, Reveillon)."),
 			"start_date": _p("string", description="First night covered by the package (YYYY-MM-DD)."),
 			"end_date": _p("string", description="Last night covered by the package inclusive (YYYY-MM-DD)."),
 			"price_2_pax": _p("number", description="Package total price for 2 guests (Base / Casal / Double). Required."),
 			"package_nights": _p("integer", description="Number of nights included in the package (default: end_date - start_date + 1)."),
 			"room_type": _p("string", description="Optional Room Type (id, code, or exact name); leave blank for all room types."),
 			"price_1_pax": _p("number", description="Package total price for 1 guest (Single)."),
-			"price_3_pax": _p("number", description="Package total price for 3 guests (Triplo / Triple)."),
-			"price_4_pax": _p("number", description="Package total price for 4 guests (Quádruplo / Quadruple)."),
-			"price_5_pax": _p("number", description="Package total price for 5 guests (Quíntuplo)."),
+			"price_3_pax": _p("number", description="Package total price for 3 guests (Triple)."),
+			"price_4_pax": _p("number", description="Package total price for 4 guests (Quadruple)."),
+			"price_5_pax": _p("number", description="Package total price for 5 guests (Quintuple)."),
 			"extra_adult_price": _p("number", description="Extra adult package rate."),
 			"child_price": _p("number", description="Child package rate."),
 			"extra_night_percent": _p("number", description="Extra night rate percentage (default 100)."),
@@ -1266,17 +1362,17 @@ TOOLS: tuple[ToolSpec, ...] = (
 		"update_holiday_package",
 		"api.update_holiday_package",
 		"""Update rates, duration (package_nights), dates, or terms of an
-		existing Holiday Package (e.g. PKG-00013 / Revellión / Carnaval).
+		existing Holiday Package (e.g. PKG-00013 / Revellion / Carnaval).
 		Accepts either the package ID or package name (accent/spelling tolerant)
 		and updates only the provided fields. Returns before and after values.""",
 		{
-			"package": _p("string", description="Holiday Package ID (e.g. PKG-00013) or package name (e.g. Revellión, Réveillon, Carnaval)."),
+			"package": _p("string", description="Holiday Package ID (e.g. PKG-00013) or package name (e.g. Revellion, Carnaval)."),
 			"package_nights": _p("integer", description="Number of nights included in the package (e.g. 3)."),
 			"price_1_pax": _p("number", description="Package total price for 1 guest (Single)."),
-			"price_2_pax": _p("number", description="Package total price for 2 guests (Casal / Double / Base)."),
-			"price_3_pax": _p("number", description="Package total price for 3 guests (Triplo / Triple)."),
-			"price_4_pax": _p("number", description="Package total price for 4 guests (Quádruplo / Quadruple)."),
-			"price_5_pax": _p("number", description="Package total price for 5 guests (Quíntuplo)."),
+			"price_2_pax": _p("number", description="Package total price for 2 guests (Double / Base)."),
+			"price_3_pax": _p("number", description="Package total price for 3 guests (Triple)."),
+			"price_4_pax": _p("number", description="Package total price for 4 guests (Quadruple)."),
+			"price_5_pax": _p("number", description="Package total price for 5 guests (Quintuple)."),
 			"extra_adult_price": _p("number", description="Extra adult package rate."),
 			"child_price": _p("number", description="Child package rate."),
 			"extra_night_percent": _p("number", description="Extra night rate percentage."),
@@ -1364,9 +1460,11 @@ TOOLS: tuple[ToolSpec, ...] = (
 	_t(
 		"send_payment_link",
 		"api.folio_payment_link",
-		"""Create an online payment link (the property's payment gateway) for a folio's outstanding balance
+		"""Create an online payment link (the property's payment gateway) for a folio's outstanding balance,
+		or for part of it with amount (more than zero, no more than the balance)
 		(SMS/email to the guest when contact details exist).""",
-		{"folio": _p("string")},
+		{"folio": _p("string"),
+		 "amount": _p("number", description="Optional: less than the balance, e.g. a deposit")},
 		required=("folio",),
 		mutating=True,
 		group="Billing",
@@ -1803,6 +1901,8 @@ TOOLS: tuple[ToolSpec, ...] = (
 			"amount": _p("number"),
 			"to_city_ledger": _p("boolean"),
 			"reference": _p("string"),
+			"card_network": CARD_NETWORK_PARAM,
+			"card_last4": CARD_LAST4_PARAM,
 		},
 		required=("group_booking",),
 		mutating=True,
@@ -2270,7 +2370,10 @@ TOOLS: tuple[ToolSpec, ...] = (
 	_t(
 		"pos_kitchen_queue",
 		"pos.kitchen_queue",
-		"KDS view: tickets waiting / cooking for the property (optional outlet).",
+		"KDS view of the property's kitchen tickets (optional outlet): open bills, "
+		"paid, room-charged and complimentary ones with dishes still to make, and "
+		"tickets made ready in the last 15 minutes. Each item's state is cooking, "
+		"held, cancelled or done; a ticket with every item done is finished.",
 		{"outlet": _p("string")},
 		property=True,
 		group="F&B",
@@ -2280,7 +2383,8 @@ TOOLS: tuple[ToolSpec, ...] = (
 		"pos.pay_order",
 		"""Settle a POS check. mode: a payment mode the property offers (Cash, Card, ...) or Room Charge.
 		Confirm the total with staff before calling.""",
-		{"order": _p("string"), "mode": _p("string")},
+		{"order": _p("string"), "mode": _p("string"),
+		 "card_network": CARD_NETWORK_PARAM, "card_last4": CARD_LAST4_PARAM},
 		required=("order", "mode"),
 		mutating=True,
 		group="F&B",
@@ -2694,6 +2798,104 @@ TOOLS: tuple[ToolSpec, ...] = (
 		group="Billing",
 		module="",
 	),
+	# Guest reviews and channel messages (#537), through the channel manager
+	_t(
+		"list_guest_reviews",
+		"guest_inbox.reviews",
+		"""Guest reviews from the booking channels, newest first: source, score out
+		of 10, text, the linked stay (reservation), reply_status (Not replied, Draft,
+		Replied, Failed), the draft and the reply sent.""",
+		{
+			"reply_status": _p("string", enum=["Not replied", "Draft", "Replied", "Failed"]),
+			"reservation": _p("string"),
+			"limit": _p("integer"),
+		},
+		property=True,
+	),
+	_t(
+		"draft_review_reply",
+		"guest_inbox.draft_review_reply",
+		"""Write a reply draft for a review in a style (formal, friendly or casual):
+		topics from the review text, tone from the score, stay details from the
+		linked reservation. Nothing is sent - show the draft to the user.""",
+		{"review": _p("string"), "style": _p("string", enum=["formal", "friendly", "casual"])},
+		required=("review",),
+		mutating=True,
+	),
+	_t(
+		"send_review_reply",
+		"guest_inbox.send_review_reply",
+		"""Send the reply to a review through the channel manager. Only after the
+		user has read and approved the exact text; pass that text. Refused for the
+		Kamra Agent: a person approves every reply.""",
+		{"review": _p("string"), "text": _p("string")},
+		required=("review", "text"),
+		mutating=True,
+	),
+	_t(
+		"list_channel_message_threads",
+		"guest_inbox.message_threads",
+		"""Guest conversations from the booking channels, one per stay: guest,
+		channel, the last message and when.""",
+		{},
+		property=True,
+	),
+	_t(
+		"read_channel_messages",
+		"guest_inbox.reservation_messages",
+		"""A stay's messages with the guest on its booking channel, oldest first.""",
+		{"reservation": _p("string")},
+		required=("reservation",),
+	),
+	_t(
+		"send_channel_message",
+		"guest_inbox.send_reservation_message",
+		"""Send a message to the guest of a stay through the booking channel it
+		came from. Confirm the text with the user first.""",
+		{"reservation": _p("string"), "text": _p("string")},
+		required=("reservation", "text"),
+		mutating=True,
+	),
+	# Rate parity and content push (#559)
+	_t(
+		"list_channel_connections",
+		"channel_manager.connection_status",
+		"""This property's channel-manager connections (Channex, STAAH, AioSell):
+		id, provider, active, mapped room types and the last availability push.
+		Use the id with channel_rate_parity and push_channel_content.""",
+		{},
+		property=True,
+		group="Channels",
+	),
+	_t(
+		"channel_rate_parity",
+		"channel_manager.rate_parity",
+		"""Rate parity breaks on one channel-manager connection: per mapped room
+		type, rate plan and day, the rate Kamra last sent against the rate the
+		channel manager holds and sends on to the OTAs. A break has channel_rate
+		null when the channel manager has no rate for that day. supported is
+		false when the provider cannot report its rates (only Channex can).""",
+		{
+			"connection": _p("string", description="Connection id, e.g. CMC-00001 (see list_channel_connections)."),
+			"date_from": _p("string", format="date", description="First day; default today."),
+			"days": _p("integer", description="Days to check, 1-90; default 30."),
+		},
+		required=("connection",),
+		group="Channels",
+	),
+	_t(
+		"push_channel_content",
+		"channel_manager.push_content",
+		"""Send the property's and each mapped room type's description, photos
+		and amenities to the channel manager. Kamra's photos replace the photos
+		held there. Returns a report row per item with status accepted or
+		rejected and the reason. supported is false when the provider has no
+		content API (only Channex has one).""",
+		{"connection": _p("string", description="Connection id, e.g. CMC-00001 (see list_channel_connections).")},
+		required=("connection",),
+		mutating=True,
+		group="Channels",
+	),
 	# AI guest booking (#228): only a `guest.booking` service account sees
 	# these (kamra.guest_booking); the booking engine prices and holds
 	_t(
@@ -2767,6 +2969,46 @@ TOOLS: tuple[ToolSpec, ...] = (
 		required=("reservation",),
 		group="Channels",
 	),
+	_t(
+		"agent_recommendations",
+		"agents_api.decisions",
+		"""What Kamra's built-in engines recommend (room allocation, demand
+		pricing, come-back messages), newest first, each with its reason,
+		confidence, the records it read and its status. By default those
+		waiting for a person (status Pending); status All lists every one. Read-only:
+		show them to the user, then call agent_decide with their answer.""",
+		{"status": _p("string", enum=["All", "Pending", "Executed", "Approved", "Rejected",
+		                              "Reverted", "Superseded", "Failed"]),
+		 "engine": _p("string", enum=["room_allocation", "demand_rate", "winback_draft"]),
+		 "limit": _p("integer")},
+		property=True,
+		group="Agents",
+	),
+	_t(
+		"agent_decision_detail",
+		"agents_api.decision_detail",
+		"""One engine decision: its inputs, the action, the reason, the records
+		it read and what became of it.""",
+		{"decision": _p("string")},
+		required=("decision",),
+		group="Agents",
+	),
+	_t(
+		"agent_decide",
+		"agents_api.decide",
+		"""Approve (approve=1) or reject (approve=0) a pending engine
+		recommendation, as the user asked. Approving carries it out now under
+		the user's own rights, through the same check a person's change gets
+		(a price inside the Rate Guardrails, a room still free); a refusal
+		leaves the decision Failed with the reason. Approving a come-back
+		message sends it to the guest. Only ever on the user's say-so.""",
+		{"decision": _p("string"),
+		 "approve": _p("integer", description="1 = approve and carry out, 0 = reject."),
+		 "note": _p("string", description="Optional reason, kept with a rejection.")},
+		required=("decision",),
+		mutating=True,
+		group="Agents",
+	),
 )
 
 BY_NAME: dict[str, ToolSpec] = {t.name: t for t in TOOLS}
@@ -2800,13 +3042,23 @@ DESTRUCTIVE = frozenset({
 # set-to-value, once per business date)
 IDEMPOTENT = frozenset({
 	"create_booking", "create_itinerary", "add_to_waitlist", "pickup_group_room", "set_late_arrival",
-	"set_room_hk_status", "set_room_rate", "save_hurdle_rate", "update_holiday_package", "run_night_audit", "rebuild_audit_pack",
+	"set_room_hk_status", "hk_bulk_update", "set_room_rate", "save_hurdle_rate", "update_holiday_package", "run_night_audit", "rebuild_audit_pack",
 	"assign_rooms_apply", "open_guest_bills",
 	"create_ar_account", "update_ar_account", "record_ar_payment",
+	"request_room_check",
 	"guest_hold_booking", "guest_confirm_booking",
 })
 # Tools that reach someone outside Kamra (a message to the guest)
-OPEN_WORLD = frozenset({"send_payment_link", "send_deposit_link", "guest_payment_link"})
+OPEN_WORLD = frozenset({"send_payment_link", "send_deposit_link", "guest_payment_link",
+                        # approving a come-back message sends it
+                        "agent_decide"})
+# Writes that record or move money: payments, refunds, deposits, waivers
+MONEY = frozenset({
+	"record_payment", "refund_payment", "record_trip_advance", "record_ar_payment",
+	"settle_group_bill", "banquet_record_receipt", "pos_pay_order",
+	"collect_security_deposit", "waive_security_deposit", "apply_allowance",
+})
+READ, WRITE, SENSITIVE_WRITE = "read", "write", "sensitive_write"
 _TITLE_WORDS = {"hk": "HK", "pos": "POS", "kot": "KOT", "id": "ID", "ar": "AR"}
 
 
@@ -2814,6 +3066,17 @@ def tool_title(name: str) -> str:
 	words = [_TITLE_WORDS.get(w, w) for w in name.split("_")]
 	first = words[0] if words[0].isupper() else words[0].capitalize()
 	return " ".join([first, *words[1:]])
+
+
+def classification(spec: ToolSpec) -> str:
+	"""read, write or sensitive_write. A tool that reads and writes is a
+	write; a sensitive write can't simply be undone, reaches someone outside
+	Kamra, or records or moves money, so a client should ask on every use."""
+	if not spec.mutating:
+		return READ
+	if spec.name in DESTRUCTIVE or spec.name in OPEN_WORLD or spec.name in MONEY:
+		return SENSITIVE_WRITE
+	return WRITE
 
 
 def annotations(spec: ToolSpec) -> dict[str, Any]:
@@ -2838,6 +3101,7 @@ def mcp_tool_list(allowed: list[ToolSpec] | None = None) -> list[dict[str, Any]]
 				"description": spec.description,
 				"inputSchema": input_schema(spec),
 				"annotations": annotations(spec),
+				"_meta": {"kamra/classification": classification(spec)},
 			}
 		)
 	return out
@@ -2870,7 +3134,16 @@ def resolve_endpoint(dotted: str):
 
 
 def tool_allowed(spec: ToolSpec, roles: set[str] | None = None) -> bool:
+	"""The endpoint's own gate: for the signed-in user, Frappe's permission
+	check on the endpoint's (doctype, permission type) - so Role Permission
+	Manager edits change the tool list too; for an explicit role set (tests,
+	previews), whether any of those roles holds that permission."""
 	fn = resolve_endpoint(spec.dotted)
+	perm = getattr(fn, "_kamra_perm", None)
+	if roles is None and perm:
+		import frappe
+
+		return frappe.has_permission(*perm, ignore_share_permissions=True)
 	allowed = getattr(fn, "_kamra_roles", None)
 	if not allowed:
 		return True
@@ -2924,6 +3197,7 @@ def call_tool(spec: ToolSpec, arguments: dict[str, Any], property: str) -> Any:
 	"""Run a tool as the current Frappe user. Mutating calls are logged."""
 	import frappe
 
+	from kamra.authz import assert_args_in_property
 	from kamra.savings import log_action
 
 	if not tool_allowed(spec):
@@ -2933,8 +3207,11 @@ def call_tool(spec: ToolSpec, arguments: dict[str, Any], property: str) -> Any:
 			f"This property does not have the '{spec.module}' module enabled.",
 			frappe.PermissionError,
 		)
+	from kamra.guest_contact import drop_masked, for_viewer
 	fn = resolve_endpoint(spec.dotted)
-	kwargs = prepare_arguments(spec, arguments or {}, property)
+	kwargs = prepare_arguments(spec, drop_masked(arguments or {}), property)
+	# the property switches were checked for the grant's property only
+	assert_args_in_property(kwargs, property)
 	# the channel doubles as the "agent call" flag the cashier PIN and the
 	# booking duplicate guard read
 	prev, frappe.flags.kamra_agent_call = frappe.flags.kamra_agent_call, "MCP"
@@ -2952,4 +3229,5 @@ def call_tool(spec: ToolSpec, arguments: dict[str, Any], property: str) -> Any:
 			agent_name="Claude (MCP)",
 			channel="MCP",
 		)
-	return result
+	# the reply travels as a JSON string the response hook can't see into
+	return for_viewer(result)

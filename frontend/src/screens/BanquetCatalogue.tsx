@@ -11,7 +11,7 @@
     list, because someone still has to carry them. */
 
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { ChefHat, Plus, Search, Trash2, UtensilsCrossed, Wrench } from "lucide-react"
+import { ChefHat, Package, Plus, Search, Trash2, UtensilsCrossed, Wrench } from "lucide-react"
 
 import {
   banquet,
@@ -38,6 +38,7 @@ import {
   inputCls,
   inr,
   MEAL_PERIODS,
+  PackagePrice,
   Select,
   SERVICE_CATEGORIES,
   SERVICE_STYLES,
@@ -53,12 +54,15 @@ const EDIT_ROLES = [
   "Administrator",
 ]
 
-type Tab = "menus" | "services" | "dishes"
+type Tab = "menus" | "services" | "dishes" | "packages"
 
 export default function BanquetCatalogue() {
   useUILanguage()
-  const { roles } = useAuth()
-  const canEdit = roles.some((r) => EDIT_ROLES.includes(r))
+  const { allowed } = useAuth()
+  const canEdit = allowed("Banquet Menu", "edit_catalogue", EDIT_ROLES)
+  // editing is the desk's; deleting is a manager's
+  const canDelete = allowed("Banquet Menu", "delete_catalogue", ["Finance", "Hotel Admin", "System Manager", "Administrator"])
+  const canSell = allowed("Venue Booking", "manage_functions", ["Front Desk", "Revenue Manager", "Kamra Agent", "Hotel Admin", "System Manager", "Administrator"])
   const [cat, setCat] = useState<Cat | null>(null)
   const [dishes, setDishes] = useState<BanquetDish[] | null>(null)
   const [tab, setTab] = useState<Tab>("menus")
@@ -125,7 +129,7 @@ export default function BanquetCatalogue() {
               onChange={(e) => setQuery(e.target.value)}
             />
           </div>
-          {canEdit && (
+          {canEdit && tab !== "packages" && (
             <Button
               onClick={() => {
                 if (tab === "menus")
@@ -178,6 +182,11 @@ export default function BanquetCatalogue() {
               ["menus", `Menus (${cat?.menus.length ?? 0})`, UtensilsCrossed],
               ["services", `Services (${cat?.services.length ?? 0})`, Wrench],
               ["dishes", `Dishes (${dishes?.length ?? 0})`, ChefHat],
+              [
+                "packages",
+                `${translate("Packages & templates")} (${(cat?.packages?.length ?? 0) + (cat?.templates?.length ?? 0)})`,
+                Package,
+              ],
             ] as [Tab, string, typeof Wrench][]
           ).map(([id, label, Icon]) => (
             <button
@@ -203,8 +212,82 @@ export default function BanquetCatalogue() {
             busy={busy}
             onChanged={load}
             onEdit={setDishDraft}
-            onDelete={(name) => act(() => banquet.deleteDish(name))}
+            onDelete={canDelete ? (name) => act(() => banquet.deleteDish(name)) : undefined}
           />
+        )}
+
+        {tab === "packages" && cat && (
+          <div className="space-y-5">
+            <p className="text-xs text-zinc-400">{translate("Build the lines on a function sheet, then use Save for reuse on its Quote step. Save again under the same name to change one.")}</p>
+            <section>
+              <h3 className="mb-2 text-sm font-medium">{translate("Catering packages")}</h3>
+              {cat.packages.length === 0 ? (
+                <Empty>{translate("No packages yet.")}</Empty>
+              ) : (
+                <ul className="grid gap-3 lg:grid-cols-2">
+                  {cat.packages.map((p) => (
+                    <li key={p.name} className="rounded-xl border border-zinc-200 px-4 py-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="font-medium">{p.package_name}</p>
+                          <p className="text-xs text-zinc-400">
+                            {p.lines.map((l) => l.item_name).join(" · ")}
+                          </p>
+                        </div>
+                        <div className="shrink-0 text-right">
+                          <PackagePrice p={p} />
+                          {canDelete && (
+                            <Button
+                              variant="ghost"
+                              className="!px-2 !py-1 !text-xs !text-rose-600"
+                              disabled={busy}
+                              aria-label={translate("Delete")}
+                              onClick={() => act(() => banquet.deletePackage(p.name))}
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+            <section>
+              <h3 className="mb-2 text-sm font-medium">{translate("Event templates")}</h3>
+              {cat.templates.length === 0 ? (
+                <Empty>{translate("No templates yet.")}</Empty>
+              ) : (
+                <ul className="divide-y divide-zinc-100 rounded-xl border border-zinc-200">
+                  {cat.templates.map((x) => (
+                    <li key={x.name} className="flex items-center justify-between gap-3 px-4 py-2 text-sm">
+                      <div>
+                        <span className="font-medium">{x.template_name}</span>
+                        <span className="ml-2 text-xs text-zinc-400">
+                          {translate(x.event_type ?? "")}
+                          {x.setup.attendees ? ` · ${translate("{pax} pax", { pax: String(x.setup.attendees) })}` : ""}
+                          {" · "}{tn(x.lines, "{n} line", "{n} lines")}
+                          {" · "}{tn(x.tasks, "{n} task", "{n} tasks")}
+                        </span>
+                      </div>
+                      {canSell && (
+                        <Button
+                          variant="ghost"
+                          className="!px-2 !py-1 !text-xs !text-rose-600"
+                          disabled={busy}
+                          aria-label={translate("Delete")}
+                          onClick={() => act(() => banquet.deleteTemplate(x.name))}
+                        >
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
         )}
 
         {tab === "menus" &&
@@ -243,7 +326,7 @@ export default function BanquetCatalogue() {
                         <span className="text-xs text-zinc-400">{translate("/pax")}</span>
                       </p>
                       <p className="text-xs text-zinc-400">
-                        {taxLabel()} {m.gst_rate}%
+                        {taxLabel()} {m.gst_rate}%{m.rates_include_tax ? ` · ${translate("incl.")}` : ""}
                       </p>
                     </div>
                   </div>
@@ -266,14 +349,16 @@ export default function BanquetCatalogue() {
                         className="!px-2 !py-1 !text-xs"
                         onClick={() => setMenuDraft(m)}
                       >{translate("Edit")}</Button>
-                      <Button
-                        variant="ghost"
-                        className="!px-2 !py-1 !text-xs !text-rose-600"
-                        disabled={busy}
-                        onClick={() => act(() => banquet.deleteMenu(m.name))}
-                      >
-                        <Trash2 className="size-3.5" />
-                      </Button>
+                      {canDelete && (
+                        <Button
+                          variant="ghost"
+                          className="!px-2 !py-1 !text-xs !text-rose-600"
+                          disabled={busy}
+                          onClick={() => act(() => banquet.deleteMenu(m.name))}
+                        >
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      )}
                     </div>
                   )}
                 </li>
@@ -318,7 +403,7 @@ export default function BanquetCatalogue() {
                       {inr(s.rate)}
                     </td>
                     <td className="py-2 pr-3 text-right tabular-nums text-zinc-500">
-                      {s.gst_rate}%
+                      {s.gst_rate}%{s.rates_include_tax ? ` (${translate("incl.")})` : ""}
                     </td>
                     <td className="py-2 pr-3 text-xs">
                       <span
@@ -343,16 +428,18 @@ export default function BanquetCatalogue() {
                             className="!px-2 !py-1 !text-xs"
                             onClick={() => setSvcDraft(s)}
                           >{translate("Edit")}</Button>
-                          <Button
-                            variant="ghost"
-                            className="!px-2 !py-1 !text-xs !text-rose-600"
-                            disabled={busy}
-                            onClick={() =>
-                              act(() => banquet.deleteService(s.name))
-                            }
-                          >
-                            <Trash2 className="size-3.5" />
-                          </Button>
+                          {canDelete && (
+                            <Button
+                              variant="ghost"
+                              className="!px-2 !py-1 !text-xs !text-rose-600"
+                              disabled={busy}
+                              onClick={() =>
+                                act(() => banquet.deleteService(s.name))
+                              }
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          )}
                         </div>
                       </td>
                     )}
@@ -446,6 +533,7 @@ function MenuSheet({
                 rate_per_pax: Number(m.rate_per_pax) || 0,
                 min_pax: Number(m.min_pax) || 0,
                 gst_rate: Number(m.gst_rate) || 0,
+                rates_include_tax: m.rates_include_tax ? 1 : 0,
                 inclusions: m.inclusions ?? null,
                 exclusions: m.exclusions ?? null,
                 courses: courses.filter((c) => (c.course ?? "").trim()),
@@ -529,6 +617,15 @@ function MenuSheet({
               onChange={(e) => set("gst_rate", e.target.value)}
             />
           </Field>
+        </div>
+
+        <div className="rounded-lg border border-zinc-200 px-3 py-2">
+          <Toggle
+            checked={Boolean(m.rates_include_tax)}
+            onChange={(v) => set("rates_include_tax", v ? 1 : 0)}
+            label={translate("Rates include tax")}
+            hint={translate("On: the plate price already contains the tax and Kamra backs it out on quotes and bills.")}
+          />
         </div>
 
         <div>
@@ -664,6 +761,7 @@ function ServiceSheet({
                 uom: s.uom,
                 rate: Number(s.rate) || 0,
                 gst_rate: Number(s.gst_rate) || 0,
+                rates_include_tax: s.rates_include_tax ? 1 : 0,
                 chargeable: s.chargeable ? 1 : 0,
                 is_alcohol: s.is_alcohol ? 1 : 0,
                 on_pack_list: s.on_pack_list ? 1 : 0,
@@ -734,6 +832,12 @@ function ServiceSheet({
           />
         </Field>
         <div className="space-y-2 rounded-lg border border-zinc-200 px-3 py-2">
+          <Toggle
+            checked={Boolean(s.rates_include_tax)}
+            onChange={(v) => set("rates_include_tax", v ? 1 : 0)}
+            label={translate("Rates include tax")}
+            hint={translate("On: the service rate already contains the tax and Kamra backs it out on quotes and bills.")}
+          />
           <Toggle
             checked={Boolean(s.chargeable)}
             onChange={(v) => set("chargeable", v ? 1 : 0)}
@@ -806,7 +910,7 @@ function DishLibrary({
   busy: boolean
   onChanged: () => void
   onEdit: (d: BanquetDish) => void
-  onDelete: (name: string) => void
+  onDelete?: (name: string) => void
 }) {
   useUILanguage()
   const [error, setError] = useState<string | null>(null)
@@ -920,7 +1024,7 @@ function DishLibrary({
                     <div className="mt-1 flex items-center justify-between gap-2">
                       <p className="text-xs text-zinc-400">
                         {d.recipe.length
-                          ? translate("{v0} ingredient{v1}", { v0: String(d.recipe.length), v1: String(d.recipe.length === 1 ? "" : "s") })
+                          ? tn(d.recipe.length, "{n} ingredient", "{n} ingredients")
                           : translate("no recipe")}
                       </p>
                       {canEdit && (
@@ -929,14 +1033,16 @@ function DishLibrary({
                             className="text-xs font-medium text-brand-700 hover:underline"
                             onClick={() => onEdit(d)}
                           >{translate("Edit")}</button>
-                          <button
-                            className="text-zinc-300 hover:text-rose-600"
-                            aria-label={translate("Delete {v0}", { v0: String(d.dish_name) })}
-                            disabled={busy}
-                            onClick={() => onDelete(d.name)}
-                          >
-                            <Trash2 className="size-3.5" />
-                          </button>
+                          {onDelete && (
+                            <button
+                              className="text-zinc-300 hover:text-rose-600"
+                              aria-label={translate("Delete {v0}", { v0: String(d.dish_name) })}
+                              disabled={busy}
+                              onClick={() => onDelete(d.name)}
+                            >
+                              <Trash2 className="size-3.5" />
+                            </button>
+                          )}
                         </span>
                       )}
                     </div>

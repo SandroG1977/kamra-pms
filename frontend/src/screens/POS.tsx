@@ -4,13 +4,23 @@ import {
   Maximize2, Minimize2, Wallet, Printer, Receipt, XCircle, Ban,
   Scissors, Users, PauseCircle, Tag, Gift, Menu, LogOut, Focus,
   Keyboard, LayoutGrid, BedDouble, ListOrdered, UserRound, MoreVertical, History,
+  SlidersHorizontal,
 } from "lucide-react"
 import PosSidePanel from "./pos/PosSidePanel"
 import SettleSheet from "./pos/SettleSheet"
 import OpenBillsPopup from "./pos/OpenBillsPopup"
+import UnsentDialog from "./pos/UnsentDialog"
+import { billReady, settleStep, unsentItems } from "../lib/unsentItems"
+import {
+  browserStore, countWaiting, newLineKey, notYetSent, putBack, readAllWaiting, readWaiting, saveWaiting,
+  waitingOrder, billWithWaiting, withStored, type Waiting,
+} from "../lib/waitingItems"
+import WaitingBadge from "./pos/WaitingBadge"
 import OrderHistory from "./pos/OrderHistory"
 import MoveRoomBill from "./pos/MoveRoomBill"
+import ModifierSheet, { type ModGroup, extrasOf } from "./pos/ModifierSheet"
 import VoidApproval, { type VoidArgs } from "./pos/VoidApproval"
+import CompanyBill, { type CompanyBillArgs } from "./pos/CompanyBill"
 import { useNavigate } from "react-router-dom"
 import { call, getCurrentProperty } from "../lib/api"
 import { subscribeRealtime } from "../lib/realtime"
@@ -21,15 +31,14 @@ import { printThermal, kotHtml, billHtml, PRINT_DIALOG_EVENT, type BillData, typ
 import { useFloorFullscreen } from "../lib/kiosk"
 import { Button } from "../components/ui/button"
 import { cn } from "../lib/utils"
-import { cur, moneyLocale, useLocale } from "../lib/money"
+import { cur, fmtAmount, moneyDigits, useLocale } from "../lib/money"
+import { addUp } from "../lib/addUp"
+import { includesCharges, menuBill } from "../lib/posPrices"
+import { stockNotice } from "../lib/stockNotice"
 import { useT, t as translate } from "../lib/i18n"
 import { docsUrl } from "../components/InfoTip"
+import { cardArgs } from "../lib/cardNetwork"
 
-
-const inr = (n: unknown) =>
-  Number(n ?? 0).toLocaleString(moneyLocale(), { maximumFractionDigits: 0 })
-const inr2 = (n: unknown) =>
-  Number(n ?? 0).toLocaleString(moneyLocale(), { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 
 interface MenuItem {
   name: string
@@ -38,12 +47,23 @@ interface MenuItem {
   price: number
   is_veg: number
   image: string | null
+  /** the choice groups this dish asks about (milk, ice, extras), by id, in till order */
+  group_ids?: string[]
+  /** only for an item with its own stock: what this outlet has left of it */
+  stock_left?: number
 }
 interface Outlet {
   name: string
   outlet_name: string
   gst_rate: number
   auto_kot?: 0 | 1
+  /** the outlet's levy (a service charge), added to every bill after discount */
+  levy_label?: string | null
+  levy_percent?: number | null
+  levy_taxable?: number | null
+  /** the menu prices already contain the outlet's tax / levy (lib/posPrices.ts) */
+  prices_include_tax?: number | null
+  prices_include_levy?: number | null
 }
 interface OpenOrder {
   name: string
@@ -62,6 +82,8 @@ interface OpenOrder {
   age_min?: number
   /** nothing sent to the kitchen for longer than the F&B setting allows */
   stale?: 0 | 1
+  /** "QR": a guest sent it from the QR menu and staff have not accepted it */
+  source?: string | null
 }
 interface TableBill {
   order: string
@@ -99,18 +121,40 @@ interface RecentOrder {
   open: boolean
 }
 interface CartLine {
+  /** this line's own id: the same dish can be on two lines (other choices, or another note) */
+  key: string
   menu_item: string
   item_name: string
+  /** the dish's own price; what its choices add comes from `options` */
   price: number
   is_veg: number
   qty: number
   instructions: string
+  /** ids of the choices ticked for this line */
+  options: string[]
+  group_ids: string[]
 }
+/** Told to the page when a refused send's lines are stored again. */
+const PUT_BACK = "kamra:waiting-put-back"
+/** The waiting lines with one bill's entry replaced, or left out. */
+const withBill = (all: Record<string, Waiting<CartLine>>, order: string, entry: Waiting<CartLine> | null) => {
+  const rest = { ...all }
+  if (entry) rest[order] = entry
+  else delete rest[order]
+  return rest
+}
+/** the same ticks, in any order */
+const sameChoices = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x))
 interface OrderItem {
   row: string
   item_name: string
   qty: number
+  rate: number
+  /** the price as on the menu, where it contains tax or levy */
+  menu_rate?: number | null
   amount: number
+  /** the choices sold with this line, as they were */
+  modifiers?: { name: string; price: number; group?: string }[]
   instructions: string | null
   kot_status: string
   voided: number
@@ -149,12 +193,29 @@ interface Detail {
   posted_to_folio?: number
   payment_mode: string | null
   discount_amount: number
+  /** the bill reads its menu prices as including tax / the levy; menu_discount is
+   *  then the discount as typed, discount_amount what it is before those charges */
+  prices_include_tax?: number | null
+  prices_include_levy?: number | null
+  menu_discount?: number | null
+  /** the tax the bill was priced with, where the menu prices include it */
+  menu_tax?: number | null
   subtotal: number
   order_total: number
+  /** what the outlet's levy added to this bill (order_total already includes it) */
+  levy_label?: string | null
+  levy_percent?: number | null
+  levy_taxable?: number | null
+  levy_amount?: number | null
   items: OrderItem[]
   guest?: string | null
   reservation?: string | null
   allergy_note?: string | null
+  source?: string | null
+  /** a QR room order proved only by room number and last name, not the stay link */
+  room_unverified?: number
+  notes?: string | null
+  kot_fired?: number
   /** live lines the kitchen already has: 0 = the captain cancels alone */
   kitchen_lines?: number
   /** the signed-in user may approve voids of food the kitchen has */
@@ -199,7 +260,7 @@ function ago(ts?: string) {
 const OUTLET_KEY = "kamra_pos_outlet"
 
 export default function POS() {
-  const { t } = useT()
+  const { t, tn } = useT()
   const { ensureUnlocked } = useCashierAuth()
   // pay_order settles Cash, Card and the country's instant modes
   const loc = useLocale()
@@ -236,12 +297,135 @@ export default function POS() {
   const [custName, setCustName] = useState("")
   const [custPhone, setCustPhone] = useState("")
   const [custAddr, setCustAddr] = useState("")
-  const [cart, setCart] = useState<CartLine[]>([]) // new lines (new bill OR next round)
+  const [newCart, setNewCart] = useState<CartLine[]>([]) // lines of a bill not created yet
+  // lines added to open bills but not yet sent, kept in this browser (lib/waitingItems)
+  const [waiting, setWaiting] = useState(() => readAllWaiting<CartLine>(browserStore()))
+  const waitingRef = useRef(waiting) // for the open list's refresh, which outlives a render
+  waitingRef.current = waiting
+  const sending = useRef<Record<string, CartLine[]>>({}) // what the server is taking right now
+  // a bill the server changed that has not been read since: not to be settled as shown
+  const unread = useRef<{ order: string } | null>(null)
+  // a bill read while a send was on its way: it may hold those lines already
+  const readMidSend = useRef<string | null>(null)
+  const selectedRef = useRef(selected) // the bill on screen, for work that outlives a render
+  selectedRef.current = selected
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+  const checking = useRef(new Set<string>())
+  const closedCheck = useRef<(rows: OpenOrder[]) => void>(() => {})
+  /** The new lines on the screen: the open bill's waiting ones, or the new order's. */
+  const cart = (selected ? waiting[selected]?.lines : newCart) ?? []
+  function setBillLines(order: string, next: CartLine[] | ((lines: CartLine[]) => CartLine[])) {
+    setWaiting((all) => {
+      const lines = typeof next === "function" ? next(all[order]?.lines ?? []) : next
+      const entry = { outlet: all[order]?.outlet ?? outlet, lines }
+      // lines on their way to the server are not stored: a reload must not offer them again
+      saveWaiting(browserStore(), order, { ...entry, lines: notYetSent(lines, sending.current[order]) })
+      return withBill(all, order, lines.length ? entry : null)
+    })
+  }
+  const setCart = (next: CartLine[] | ((lines: CartLine[]) => CartLine[])) =>
+    selected ? setBillLines(selected, next) : setNewCart(next)
+  /** Give a bill's lines to the server. While it has them they are out of the
+   *  browser's store; once taken they stop waiting, and if it refuses they are
+   *  stored again, even when the till has moved to another page. */
+  async function handOver<T>(order: string, lines: CartLine[], run: () => Promise<T>): Promise<T> {
+    sending.current[order] = lines
+    saveWaiting(browserStore(), order, { outlet, lines: [] })
+    try {
+      const result = await run()
+      delete sending.current[order]
+      if (readMidSend.current === order) readMidSend.current = null
+      unread.current = { order }
+      // a till page left meanwhile stores nothing: its list is old, and the store is right
+      if (mounted.current) {
+        const stored = readWaiting<CartLine>(browserStore(), order)?.lines ?? []
+        setBillLines(order, (c) => withStored(notYetSent(c, lines), stored, lines))
+      }
+      return result
+    } catch (e) {
+      delete sending.current[order]
+      if (readMidSend.current === order) readMidSend.current = null
+      const kept = readWaiting<CartLine>(browserStore(), order)?.lines ?? []
+      saveWaiting(browserStore(), order, { outlet, lines: putBack(kept, lines) })
+      setWaiting((all) => ({ ...all })) // the lines' own controls come back
+      window.dispatchEvent(new CustomEvent(PUT_BACK, { detail: order })) // for a till page opened since
+      throw e
+    }
+  }
+  /** A line the server is taking right now cannot be changed under it. */
+  const onItsWay = (key: string) => !!selected && !!sending.current[selected]?.some((l) => l.key === key)
+  function forgetBill(order: string) {
+    waitingRef.current = withBill(waitingRef.current, order, null)
+    saveWaiting(browserStore(), order, { outlet, lines: [] })
+    setBillLines(order, [])
+  }
+  /** Items waiting on a bill that has been closed can never go on it: drop them and say so. */
+  function forgetIfClosed(bill: Detail): string | null {
+    if (bill.status !== "Delivered" && bill.status !== "Cancelled") return null
+    const n = countWaiting(waitingRef.current[bill.name])
+    if (!n || sending.current[bill.name]) return null
+    forgetBill(bill.name)
+    return tn(n, "{n} item waiting on {bill} was removed because the bill is closed.",
+      "{n} items waiting on {bill} were removed because the bill is closed.", { bill: bill.name })
+  }
+  /** A bill missing from the open list may only be missing from an old list, so
+   *  ask about it before dropping its items. */
+  async function dropClosedBills(rows: OpenOrder[]) {
+    const missing = Object.entries(waitingRef.current).filter(([order, kept]) =>
+      kept.outlet === outlet && !rows.some((r) => r.name === order) && !checking.current.has(order))
+    const said: string[] = []
+    for (const [order] of missing) {
+      checking.current.add(order)
+      try {
+        const message = forgetIfClosed(await call<Detail>("kamra.pos.order_detail", { order }))
+        if (message) said.push(message)
+      } catch { /* no answer: keep the items */ } finally {
+        checking.current.delete(order)
+      }
+    }
+    if (said.length) setError(said.join(" "))
+  }
+  closedCheck.current = (rows) => void dropClosedBills(rows)
+  useEffect(() => {
+    const reread = (order: string | null) => {
+      if (!order || sending.current[order]) return null
+      return { order, kept: readWaiting<CartLine>(browserStore(), order) }
+    }
+    // another tab on this till changed what waits on a bill
+    const onStorage = (e: StorageEvent) => {
+      const now = reread(waitingOrder(e.key))
+      if (now) setWaiting((all) => withBill(all, now.order, now.kept))
+    }
+    // a send started on an earlier visit to this page failed: its lines are stored again
+    const onPutBack = (e: Event) => {
+      const now = reread((e as CustomEvent<string>).detail)
+      if (now?.kept) setWaiting((all) => withBill(all, now.order, now.kept))
+    }
+    window.addEventListener("storage", onStorage)
+    window.addEventListener(PUT_BACK, onPutBack)
+    return () => {
+      window.removeEventListener("storage", onStorage)
+      window.removeEventListener(PUT_BACK, onPutBack)
+    }
+  }, [])
+  const waitingOn = (order: string) => countWaiting(waiting[order])
+  // the choice groups of this outlet's menu, and the sheet that asks for them
+  const [groups, setGroups] = useState<Record<string, ModGroup>>({})
+  const [picking, setPicking] = useState<{
+    menu_item: string; item_name: string; price: number; group_ids: string[]
+    /** set while changing the choices of a line already in the cart */
+    key?: string; initial: string[]
+  } | null>(null)
   const [discount, setDiscount] = useState("")
   const [discOpen, setDiscOpen] = useState(false)
   const [printKot, setPrintKot] = useState(() => localStorage.getItem("pos_print_kot") !== "0")
   const [settling, setSettling] = useState(false)
   const [sheetNc, setSheetNc] = useState(false) // NC tender open inside the settle sheet
+  const [asking, setAsking] = useState(false) // "send to kitchen?" before the settle sheet
   const [voiding, setVoiding] = useState<OrderItem | null>(null)
   const [cancelling, setCancelling] = useState(false)
   // the side panel (orders list / who the bill is for) and its live refresh
@@ -306,11 +490,21 @@ export default function POS() {
 
   const loadMenu = useCallback(() => {
     if (!outlet) return
-    call<{ categories: { category: string; items: MenuItem[] }[] }>("kamra.pos.pos_menu", { outlet })
-      .then((m) => { setCats(m.categories); setCat("All") })
+    call<{ categories: { category: string; items: MenuItem[] }[]; modifier_groups?: ModGroup[] }>("kamra.pos.pos_menu", { outlet })
+      .then((m) => {
+        setCats(m.categories); setCat("All")
+        setGroups(Object.fromEntries((m.modifier_groups ?? []).map((g) => [g.name, g])))
+      })
       .catch((e) => setError(serverError(e)))
   }, [outlet])
   useEffect(loadMenu, [loadMenu])
+  const [stockNote, setStockNote] = useState<string | null>(null)
+  /** What items with their own stock have left, after a bill moved some. */
+  function refreshStock() {
+    if (!cats.some((c) => c.items.some((i) => i.stock_left !== undefined))) return
+    call<{ categories: { category: string; items: MenuItem[] }[] }>("kamra.pos.pos_menu", { outlet })
+      .then((m) => setCats(m.categories)).catch(() => {})
+  }
   const loadWaiters = useCallback(() => {
     if (!outlet) return
     call<string[]>("kamra.pos.waiters", { outlet }).then(setWaiterNames).catch(() => {})
@@ -329,7 +523,8 @@ export default function POS() {
 
   const loadOpen = useCallback(() => {
     if (!outlet) return
-    call<OpenOrder[]>("kamra.pos.open_orders", { outlet }).then(setOpen).catch(() => {})
+    call<OpenOrder[]>("kamra.pos.open_orders", { outlet })
+      .then((rows) => { setOpen(rows); closedCheck.current(rows) }).catch(() => {})
     call<{ tables: TableTile[] }>("kamra.pos.table_map", { outlet })
       .then((d) => setTables(d.tables)).catch(() => {})
     call<RecentOrder[]>("kamra.pos.recent_orders", { outlet }).then(setRecent).catch(() => {})
@@ -347,7 +542,7 @@ export default function POS() {
   }, [loadOpen, outlet])
 
   function resetPanel() {
-    setCart([]); setDiscount(""); setDiscOpen(false); setSettling(false); setSheetNc(false)
+    setNewCart([]); setDiscount(""); setDiscOpen(false); setSettling(false); setSheetNc(false); setAsking(false); setStockNote(null)
     setVoiding(null); setCancelling(false)
     setSplitMode(false); setSplitSel(new Set()); setChooser(null)
     setNcOpen(false); setNcBy("Captain"); setNcNote("")
@@ -395,8 +590,14 @@ export default function POS() {
     setTablesOpen(false)
     setMobilePane("bill") // an existing bill opens on the bill on a phone
     if (opts?.popup) setBillsPopupOpen(true)
-    const d = await call<Detail>("kamra.pos.order_detail", { order: name })
+    // a send that failed while the till was elsewhere may have put lines back
+    const kept = sending.current[name] ? null : readWaiting<CartLine>(browserStore(), name)
+    if (kept) setWaiting((all) => withBill(all, name, kept))
+    const d = await readBill(name)
+    if (selectedRef.current !== name) return // another bill has been picked since
     setDetail(d)
+    const message = forgetIfClosed(d)
+    if (message) setError(message)
   }
   // the waiter box follows the bill that is open
   useEffect(() => { setWaiter(detail?.waiter || "") }, [detail?.name]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -416,8 +617,16 @@ export default function POS() {
   }
   async function reloadDetail() {
     if (!selected) return
-    const d = await call<Detail>("kamra.pos.order_detail", { order: selected })
-    setDetail(d)
+    const order = selected
+    const d = await readBill(order)
+    if (selectedRef.current === order) setDetail(d) // the till may have moved on meanwhile
+  }
+  async function readBill(order: string) {
+    const changed = unread.current // a change made after this read began is not in it
+    const d = await call<Detail>("kamra.pos.order_detail", { order })
+    if (changed?.order === order && unread.current === changed) unread.current = null
+    if (sending.current[order]) readMidSend.current = order
+    return d
   }
   /** Cycle open bills (F3); from "new bill" it enters at the first tab. */
   function traverse(dir: 1 | -1) {
@@ -429,34 +638,77 @@ export default function POS() {
     openTab(open[next].name)
   }
 
-  const addToCart = (it: MenuItem) => {
+  const addToCart = (it: MenuItem, options: string[] = []) => {
+    const short = stockNotice(it)
+    setStockNote(short ? t("{name}: {qty} left. You can still sell it.", short) : null)
+    const key = newLineKey()
     setCart((c) => {
-      const ex = c.find((l) => l.menu_item === it.name)
+      // the same dish with the same choices adds to its line; one without a note is preferred,
+      // so a tap does not pile onto "no straw" when a plain line is there
+      const matches = c.filter((l) => l.menu_item === it.name && sameChoices(l.options, options))
+      const ex = matches.find((l) => !l.instructions) ?? matches[0]
       // bump qty and move that line to the top so the add is never buried
       if (ex) {
-        const next = c.map((l) => l.menu_item === it.name ? { ...l, qty: l.qty + 1 } : l)
-        const line = next.find((l) => l.menu_item === it.name)!
-        return [line, ...next.filter((l) => l.menu_item !== it.name)]
+        return [{ ...ex, qty: ex.qty + 1 }, ...c.filter((l) => l.key !== ex.key)]
       }
       return [{
-        menu_item: it.name, item_name: it.item_name, price: it.price,
-        is_veg: it.is_veg, qty: 1, instructions: "",
+        key, menu_item: it.name, item_name: it.item_name, price: it.price,
+        is_veg: it.is_veg, qty: 1, instructions: "", options, group_ids: it.group_ids ?? [],
       }, ...c]
     })
   }
-  const setQty = (mi: string, d: number) =>
-    setCart((c) => c.flatMap((l) => l.menu_item === mi ? (l.qty + d <= 0 ? [] : [{ ...l, qty: l.qty + d }]) : [l]))
-  const setInstr = (mi: string, v: string) =>
-    setCart((c) => c.map((l) => l.menu_item === mi ? { ...l, instructions: v } : l))
+  const groupsOf = (ids: string[]) => ids.map((id) => groups[id]).filter(Boolean)
+  /** What one of the line sells for: the dish plus the choices ticked. The server prices it again. */
+  const unitOf = (l: CartLine) => l.price + extrasOf(groupsOf(l.group_ids), l.options)
+  /** A dish with a compulsory group asks first; one with only optional groups adds at once
+   *  (its line has an Options button), so a quick order stays one tap. */
+  const tapItem = (it: MenuItem) => {
+    const gs = groupsOf(it.group_ids ?? [])
+    if (gs.some((g) => g.required)) {
+      setPicking({ menu_item: it.name, item_name: it.item_name, price: it.price, group_ids: it.group_ids ?? [], initial: [] })
+    } else addToCart(it)
+  }
+  const editOptions = (l: CartLine) =>
+    setPicking({ menu_item: l.menu_item, item_name: l.item_name, price: l.price, group_ids: l.group_ids, key: l.key, initial: l.options })
+  const chosen = (options: string[]) => {
+    if (!picking) return
+    const p = picking
+    setPicking(null)
+    if (!p.key) {
+      addToCart({ name: p.menu_item, item_name: p.item_name, price: p.price, category: "", is_veg: 0, image: null, group_ids: p.group_ids,
+        stock_left: cats.flatMap((c) => c.items).find((i) => i.name === p.menu_item)?.stock_left }, options)
+      return
+    }
+    // changing a line's choices: it merges into another line only when that one is now the same
+    // dish, choices AND note; otherwise both stay, so no note is lost or spread to more plates
+    setCart((c) => {
+      const line = c.find((l) => l.key === p.key)
+      if (!line) return c
+      const rest = c.filter((l) => l.key !== p.key)
+      const twin = rest.find((l) => l.menu_item === line.menu_item && sameChoices(l.options, options)
+        && l.instructions.trim() === line.instructions.trim())
+      if (twin) return rest.map((l) => l === twin ? { ...l, qty: l.qty + line.qty } : l)
+      return c.map((l) => l.key === p.key ? { ...l, options } : l)
+    })
+  }
+  const setQty = (key: string, d: number) =>
+    setCart((c) => c.flatMap((l) => l.key === key ? (l.qty + d <= 0 ? [] : [{ ...l, qty: l.qty + d }]) : [l]))
+  const setInstr = (key: string, v: string) =>
+    setCart((c) => c.map((l) => l.key === key ? { ...l, instructions: v } : l))
 
-  const newSubtotal = cart.reduce((s, l) => s + l.qty * l.price, 0)
+  const newSubtotal = cart.reduce((s, l) => s + l.qty * unitOf(l), 0)
   const disc = Math.min(Number(discount) || 0, selected ? Number.MAX_SAFE_INTEGER : newSubtotal)
 
+  const running = useRef(0) // actions under way: the till is busy until the last one ends
   async function act(fn: () => Promise<unknown>) {
+    running.current += 1
     setBusy(true); setError(null)
-    try { await fn(); loadOpen() }
+    try { await fn(); loadOpen(); refreshStock() }
     catch (e) { setError(serverError(e)) }
-    finally { setBusy(false) }
+    finally {
+      running.current -= 1
+      if (running.current === 0) setBusy(false)
+    }
   }
 
   const outletDoc = outlets.find((o) => o.name === outlet)
@@ -472,10 +724,62 @@ export default function POS() {
           ? `${d.order_type}${d.customer_name ? ` · ${d.customer_name.split(" ")[0]}` : ""}`
           : (d.name || "Bill")
 
-  // what the bill panel is pricing right now
-  const taxable = selected && detail ? Number(detail.order_total || 0) : newSubtotal - disc
-  const gstAmt = taxable * gstRate / 100
-  const grand = taxable + gstAmt
+  // what the bill panel is pricing right now: the items after discount, the outlet's
+  // levy on top, and the tax on the items plus the levy when the levy is taxed.
+  // A new bill whose menu prices include those is read back to before them first.
+  const cut = !(selected && detail) && outletDoc && includesCharges(outletDoc)
+    ? menuBill(outletDoc, cart.map((l) => ({ qty: l.qty, unit: unitOf(l) })), disc) : null
+  const levyAmt = selected && detail ? Number(detail.levy_amount || 0)
+    : cut ? cut.levy
+    : Number(outletDoc?.levy_percent) > 0 && newSubtotal - disc > 0
+      ? Math.round((newSubtotal - disc) * Number(outletDoc?.levy_percent)) / 100 : 0
+  const levyLabel = (selected && detail ? detail.levy_label || outletDoc?.levy_label : outletDoc?.levy_label) || t("Service charge")
+  const levyTaxed = (selected && detail ? detail.levy_taxable : outletDoc?.levy_taxable) !== 0
+  const billed = selected && detail ? Number(detail.order_total || 0) - levyAmt : cut ? cut.base : newSubtotal - disc
+  const taxable = billed + (levyTaxed ? levyAmt : 0)
+  // (a saved bill with tax inside its prices keeps the tax it was priced with)
+  const gstAmt = cut ? cut.tax
+    : selected && detail && Number(detail.prices_include_tax) === 1 && detail.status !== "Cancelled"
+      ? Number(detail.menu_tax || 0) : taxable * gstRate / 100
+  const grand = billed + levyAmt + gstAmt
+  // whether the picked bill is the one on screen: nothing is sent or settled before it is
+  const ready = billReady(selected, detail)
+  // what the till shows on an open bill with lines still waiting: all the guest will owe
+  // once they are on it. The settle sheet keeps to the saved bill, which is what is charged.
+  // lines on their way are left out once the bill has been read with a send running
+  const toCount = selected && readMidSend.current === selected
+    ? notYetSent(cart, sending.current[selected]) : cart
+  const counting = selected && detail && ready && toCount.length > 0
+    && detail.status !== "Delivered" && detail.status !== "Cancelled" ? detail : null
+  const waitingLines = toCount.map((l) => ({ qty: l.qty, unit: unitOf(l) }))
+  // where the menu prices contain tax or levy, the whole bill is worked again from menu
+  // prices, with the switches the bill itself was priced with, so nothing is charged twice
+  const inclusive = counting && outletDoc && includesCharges(counting) && !counting.nc
+    ? menuBill(
+      { ...outletDoc, prices_include_tax: counting.prices_include_tax, prices_include_levy: counting.prices_include_levy },
+      [...counting.items.filter((i) => !i.voided).map((i) => ({ qty: i.qty, unit: Number(i.menu_rate ?? i.rate) })),
+        ...waitingLines],
+      Number(counting.menu_discount || 0))
+    : null
+  const pending = inclusive ?? (counting ? billWithWaiting(counting, waitingLines, outletDoc ?? {}) : null)
+  const shown = pending ?? { levy: levyAmt, tax: gstAmt, total: grand }
+  // the figures as printed on the bill: the lines add up to the subtotal, and a Rounding row
+  // appears only when the printed pieces still miss the printed total (see lib/addUp.ts)
+  const fig = addUp({
+    digits: moneyDigits(),
+    lines: selected && detail
+      ? inclusive ? inclusive.lines
+        : [...detail.items.filter((i) => !i.voided).map((i) => i.amount),
+          ...(pending ? toCount.map((l) => l.qty * unitOf(l)) : [])]
+      : cut ? cut.lines : cart.map((l) => l.qty * unitOf(l)),
+    discount: selected && detail ? inclusive ? inclusive.discount : detail.discount_amount
+      : cut ? cut.discount : disc,
+    levy: shown.levy, taxes: [shown.tax], total: shown.total,
+  })
+  const showRounding = fig.rounding !== 0 && !(selected && detail?.nc)
+  // the discount button shows the figure as it was typed
+  const typedDiscount = !(selected && detail) ? disc
+    : includesCharges(detail) ? Number(detail.menu_discount || 0) : detail.discount_amount
 
   function printSavedKot(t: KotTicket, reprint = false) {
     printThermal(`KOT #${t.kot_no}`, kotHtml({
@@ -492,7 +796,7 @@ export default function POS() {
     ticket?: KotTicket
     till_ticket?: KotTicket
     print_jobs?: { printer_name: string }[]
-    fired_items: { item_name: string; qty: number; instructions?: string | null }[]
+    fired_items: KotLine[]
   }, label: string, type: string | null,
                          customer?: string | null, address?: string | null,
                          ncBy?: string | null) {
@@ -523,6 +827,9 @@ export default function POS() {
     printSavedKot(mine)
   }
 
+  const cartItems = () =>
+    cart.map((l) => ({ menu_item: l.menu_item, qty: l.qty, instructions: l.instructions, modifiers: l.options }))
+
   function newBillArgs() {
     return {
       outlet, property: getCurrentProperty(),
@@ -537,7 +844,7 @@ export default function POS() {
       delivery_address: orderType === "Delivery" ? custAddr || null : null,
       // a walk-in customer picked in the guest panel (a room bill is its guest's)
       guest: draftGuest && !(orderType === "Room Service" || (orderType === "Dine In" && room)) ? draftGuest.guest : null,
-      items: cart.map((l) => ({ menu_item: l.menu_item, qty: l.qty, instructions: l.instructions })),
+      items: cartItems(),
     }
   }
   const newBillLabel = () =>
@@ -560,7 +867,7 @@ export default function POS() {
   async function createBill(fire: boolean) {
     if (fire) {
       // one round trip: create, discount, confirm and fire on the server
-      const kot = await confirmFree((allowZero) => call<{ order: string; kot_no: number | null; fired_items: { item_name: string; qty: number; instructions?: string | null }[]; ticket?: KotTicket }>(
+      const kot = await confirmFree((allowZero) => call<{ order: string; kot_no: number | null; fired_items: KotLine[]; ticket?: KotTicket }>(
         "kamra.pos.send_order", { ...newBillArgs(), discount: disc > 0 ? disc : 0, allow_zero: allowZero ? 1 : 0 }))
       maybePrintKot(kot, newBillLabel(), orderType,
         custName || null, orderType === "Delivery" ? custAddr || null : null)
@@ -573,19 +880,20 @@ export default function POS() {
   }
 
   async function kotAction() { // F6 - fire the kitchen ticket
+    if (busy) return // a second press must not send the same dishes again
+    if (!billReady(selected, detail)) return // the bill just picked is still loading
     if (selected) {
       if (cart.length === 0) return
       await act(async () => {
         // one round trip: add the round and fire it on the server
-        const kot = await confirmFree((allowZero) => call<{ kot_no: number | null; nc?: boolean; ticket?: KotTicket; fired_items: { item_name: string; qty: number; instructions?: string | null }[] }>(
+        const kot = await handOver(selected, cart, () => confirmFree((allowZero) => call<{ kot_no: number | null; nc?: boolean; ticket?: KotTicket; fired_items: KotLine[] }>(
           "kamra.pos.send_round", {
             order: selected,
-            items: cart.map((l) => ({ menu_item: l.menu_item, qty: l.qty, instructions: l.instructions })),
+            items: cartItems(),
             allow_zero: allowZero ? 1 : 0,
-          }))
+          })))
         if (detail) maybePrintKot(kot, orderLabel(detail), detail.order_type,
           detail.customer_name, detail.delivery_address, detail.nc_authorized_by)
-        setCart([])
         // the till is free now; the bill panel catches up in the background
         void reloadDetail().catch(() => {})
       })
@@ -594,30 +902,91 @@ export default function POS() {
       await act(async () => { await createBill(true); newOrder() })
     }
   }
+  /** A guest's QR order: staff take it over and it goes to the kitchen like any KOT. */
+  async function acceptGuestOrder() {
+    if (!selected || busy || !detail) return
+    const order = selected
+    await act(async () => {
+      const kot = await call<Parameters<typeof maybePrintKot>[0]>("kamra.guest_ordering.accept_guest_order", { order })
+      maybePrintKot(kot, orderLabel(detail), detail.order_type,
+        detail.customer_name, detail.delivery_address, detail.nc_authorized_by)
+      await reloadDetail()
+    })
+  }
   async function hold() { // F5 - park the bill without firing
-    if (selected || cart.length === 0) return
+    if (busy || selected || cart.length === 0) return
     await act(async () => { await createBill(false); newOrder() })
   }
+  function openSettle() { setSettling(true); setSheetNc(false) }
+  // dishes of the open bill the kitchen has not had
+  const unsent = unsentItems(selected ? detail : null, cart)
   async function proceedToPay() { // F4 - opens the settle overlay
+    if (busy) return // a second press while the first is still being sent
     setBillMenuOpen(false)
     setMoreOpen(false)
-    if (selected && detail) {
-      setSettling(true); setSheetNc(false)
-      setMobilePane("bill")
-    } else if (cart.length > 0) {
+    const step = settleStep(selected, detail, unsent.length, settling, cart.length)
+    if (step === "wait" || step === "nothing") return
+    if (step === "create") {
       await act(async () => {
         const order = await createBill(true)
         await openTab(order)
-        setSettling(true)
+        if (selectedRef.current === order) setSettling(true)
       })
+      return
     }
+    setMobilePane("bill")
+    // changed since it was read (a re-read failed): show the bill as it is first
+    if (unread.current?.order === selected) await act(reloadDetail)
+    else if (step === "ask") setAsking(true)
+    else openSettle()
   }
-  async function settle(mode: string) {
+  /** After sending or adding for payment: dishes tapped meanwhile are asked about
+   *  first, and the panel never opens over another bill. */
+  function payFor(order: string) {
+    if (selectedRef.current !== order) return
+    if (countWaiting(waitingRef.current[order])) setAsking(true)
+    else openSettle()
+  }
+  /** Send everything unsent, the new dishes included, then take payment. */
+  async function sendThenPay() {
+    if (!selected || busy) return
+    const order = selected
+    setAsking(false)
+    await act(async () => {
+      type Fired = Parameters<typeof maybePrintKot>[0]
+      const kot = cart.length > 0
+        ? await handOver(order, cart, () => confirmFree((allowZero) => call<Fired>("kamra.pos.send_round", {
+          order, items: cartItems(), allow_zero: allowZero ? 1 : 0,
+        })))
+        : await call<Fired>("kamra.pos.fire_kot", { order })
+      if (detail) maybePrintKot(kot, orderLabel(detail), detail.order_type,
+        detail.customer_name, detail.delivery_address, detail.nc_authorized_by)
+      await reloadDetail()
+      payFor(order)
+    })
+  }
+  /** Take payment without sending; new dishes still go on the bill, so they are charged. */
+  async function skipThenPay() {
+    if (!selected || busy) return
+    const order = selected
+    const free = cart.filter((l) => unitOf(l) === 0).map((l) => l.item_name)
+    if (free.length && !window.confirm(t("Items with no price: {names}. Add them to the bill anyway?",
+      { names: free.join(", ") }))) return
+    setAsking(false)
+    await act(async () => {
+      if (cart.length > 0) {
+        await handOver(order, cart, () => call("kamra.pos.add_items", { order, items: cartItems() }))
+      }
+      await reloadDetail()
+      payFor(order)
+    })
+  }
+  async function settle(mode: string, card?: { network?: string; last4?: string }) {
     if (!selected) return
     const order = selected
     await act(async () => {
       await ensureUnlocked()
-      await call("kamra.pos.pay_order", { order, mode })
+      await call("kamra.pos.pay_order", { order, mode, ...cardArgs(mode, card?.network, card?.last4) })
       await sendBill(order)
       newOrder()
     })
@@ -639,6 +1008,18 @@ export default function POS() {
       await call("kamra.pos.charge_to_room", { order, room: postRoom })
       await call("kamra.pos.deliver_order", { order })
       setPostRoom("")
+      newOrder()
+    })
+  }
+  /** Bill to a company: on the company's account, then print the bill.
+   *  Errors go back to the CompanyBill box (credit control, approval). */
+  async function billCompany(a: CompanyBillArgs) {
+    if (!selected) return
+    const order = selected
+    await ensureUnlocked()
+    await call("kamra.pos.bill_to_company", { order, ...a })
+    await act(async () => {
+      await sendBill(order)
       newOrder()
     })
   }
@@ -673,7 +1054,8 @@ export default function POS() {
       setPrintNote(translate("Reprinting KOT #{v0}.", { v0: String(last.kot_no) }))
       return
     }
-    const items = detail.items.filter((i) => !i.voided && i.kot_status !== "New")
+    const items: KotLine[] = detail.items.filter((i) => !i.voided && i.kot_status !== "New")
+      .map((i) => ({ ...i, modifiers: (i.modifiers ?? []).map((m) => m.name) }))
     if (!items.length) return
     printThermal(`KOT #${detail.kot_no}`, kotHtml({
       outlet: outletName, kot_no: detail.kot_no, label: orderLabel(detail),
@@ -711,9 +1093,11 @@ export default function POS() {
     const sent = voiding.kot_status !== "New" ? 1 : 0
     await act(async () => {
       await selfApproval(sent)
-      await call("kamra.pos.void_item", { order: selected, item_row: voiding.row, ...a })
+      const r = await call<{ pending?: boolean }>("kamra.pos.void_item", { order: selected, item_row: voiding.row, ...a })
       setVoiding(null)
       await reloadDetail()
+      // a connected app approves voids here: the line stays until it answers
+      if (r?.pending) setError("Sent for approval. The line stays on the bill until it is approved.")
     })
   }
   /** A line nobody sent to the kitchen comes off: no reason, nothing cooked. */
@@ -728,7 +1112,13 @@ export default function POS() {
     if (!selected) return
     await act(async () => {
       await selfApproval(detail?.kitchen_lines ?? 0)
-      await call("kamra.pos.cancel_order", { order: selected, ...a })
+      const r = await call<{ pending?: boolean }>("kamra.pos.cancel_order", { order: selected, ...a })
+      if (r?.pending) {
+        await reloadDetail()
+        setError("Sent for approval. The bill stays open until it is approved.")
+        return
+      }
+      forgetBill(selected)
       newOrder()
     })
   }
@@ -784,11 +1174,13 @@ export default function POS() {
   }
 
   // F-key shortcuts (the bar at the bottom is the legend)
-  const keysRef = useRef({ newOrder, traverse, proceedToPay, hold, kotAction })
-  keysRef.current = { newOrder, traverse, proceedToPay, hold, kotAction }
+  const keysRef = useRef({ newOrder, traverse, proceedToPay, hold, kotAction, asking })
+  keysRef.current = { newOrder, traverse, proceedToPay, hold, kotAction, asking }
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const k = keysRef.current
+      // the settle question is answered first
+      if (k.asking && /^F[2-6]$/.test(e.key)) { e.preventDefault(); return }
       if (e.key === "F2") { e.preventDefault(); k.newOrder() }
       else if (e.key === "F3") { e.preventDefault(); k.traverse(1) }
       else if (e.key === "F4") { e.preventDefault(); k.proceedToPay() }
@@ -926,11 +1318,13 @@ export default function POS() {
                             </div>
                             <div className="truncate text-[10px] opacity-70">
                               {tile.bills > 0
-                                ? <>{cur()}{inr(tile.order_total)}{tile.guests ? <> · <Users className="inline size-2.5" />{tile.guests}</> : null}</>
+                                ? <>{cur()}{fmtAmount(tile.order_total)}{tile.guests ? <> · <Users className="inline size-2.5" />{tile.guests}</> : null}</>
                                 : tile.state === "reserved" ? `${t("Res")} ${tile.res_time} · ${tile.res_guest || ""}`
                                   : tile.state === "cleaning" ? t("Cleaning")
                                     : tile.seats ? t("{n} seats", { n: tile.seats }) : " "}
                             </div>
+                            <WaitingBadge className="mt-1 inline-block"
+                              n={tile.orders.reduce((sum, b) => sum + waitingOn(b.order), 0)} />
                           </button>
                         ))}
                         {groupName === null && visibleTables.length === 0 && (
@@ -988,7 +1382,7 @@ export default function POS() {
                         {t.orders.map((b) => (
                           <button key={b.order} onClick={() => openTab(b.order)}
                             className={"flex w-full items-center justify-between rounded-lg border px-2 py-1 text-xs transition " + TILE[b.state]}>
-                            <span>{translate(b.label)}</span><span className="tabular-nums">{cur()}{inr(b.order_total)}</span>
+                            <span>{translate(b.label)}</span><WaitingBadge n={waitingOn(b.order)} /><span className="tabular-nums">{cur()}{fmtAmount(b.order_total)}</span>
                           </button>
                         ))}
                         <button onClick={() => newOrder(t.table)}
@@ -1009,7 +1403,8 @@ export default function POS() {
                       <button key={o.name} onClick={() => openTab(o.name)}
                         className={"rounded-lg border px-2 py-1 text-xs transition " +
                           (selected === o.name ? "border-brand-600 bg-brand-50 font-semibold text-brand-700" : "border-zinc-200 bg-white hover:border-brand-400")}>
-                        {translate(o.label)} <span className="tabular-nums text-zinc-400">{cur()}{inr(o.order_total)}</span>
+                        {translate(o.label)} <span className="tabular-nums text-zinc-400">{cur()}{fmtAmount(o.order_total)}</span>
+                        <WaitingBadge n={waitingOn(o.name)} className="ms-1" />
                       </button>
                     ))}
                   </div>
@@ -1030,14 +1425,18 @@ export default function POS() {
                             className={cn("flex w-full items-center justify-between gap-2 rounded-lg border px-2 py-1.5 text-xs",
                               o.stale ? "border-rose-300 bg-rose-50" : "border-amber-200 bg-amber-50",
                               selected === o.name && "ring-2 ring-brand-600")}>
-                            <span className={cn("min-w-0 truncate font-semibold", o.stale ? "text-rose-900" : "text-amber-900")}>{translate(o.label)}</span>
+                            <span className={cn("min-w-0 truncate font-semibold", o.stale ? "text-rose-900" : "text-amber-900")}>
+                              {o.source === "QR" && <span className="me-1 rounded bg-brand-600 px-1 text-[10px] font-bold text-white">{t("QR")}</span>}
+                              {translate(o.label)}
+                            </span>
                             <span className="flex shrink-0 items-center gap-1.5">
+                              <WaitingBadge n={waitingOn(o.name)} />
                               <span className={cn("rounded-full px-1.5 py-0.5 text-[10px] font-semibold",
                                 o.stale ? "bg-rose-600 text-white" : "bg-amber-200 text-amber-900")}
                                 title={t("Not sent to the kitchen for {mins} min", { mins: o.age_min ?? 0 })}>
                                 {ago(o.creation)}
                               </span>
-                              <span className="tabular-nums text-amber-800">{cur()}{inr(o.order_total)}</span>
+                              <span className="tabular-nums text-amber-800">{cur()}{fmtAmount(o.order_total)}</span>
                             </span>
                           </button>
                         </li>
@@ -1060,7 +1459,10 @@ export default function POS() {
                             <span className="font-semibold text-sky-900">
                               {translate(o.label)}{o.kot_no ? translate(" · KOT {v0}", { v0: String(o.kot_no) }) : ""}
                             </span>
-                            <span className="tabular-nums text-sky-800">{cur()}{inr(o.order_total)}</span>
+                            <span className="flex shrink-0 items-center gap-1.5">
+                              <WaitingBadge n={waitingOn(o.name)} />
+                              <span className="tabular-nums text-sky-800">{cur()}{fmtAmount(o.order_total)}</span>
+                            </span>
                           </button>
                         </li>
                       ))}
@@ -1089,7 +1491,8 @@ export default function POS() {
                         <span className="ml-1 text-zinc-400">· {translate(r.order_type)}</span>
                       </span>
                       <span className="flex shrink-0 items-center gap-1.5 tabular-nums">
-                        <span className="font-semibold">{cur()}{inr(r.order_total)}</span>
+                        <WaitingBadge n={waitingOn(r.name)} />
+                        <span className="font-semibold">{cur()}{fmtAmount(r.order_total)}</span>
                         {r.nc ? <span className="rounded bg-amber-50 px-1 text-[10px] font-bold text-amber-700">{translate("NC")}</span>
                           : r.paid ? <span className="rounded bg-emerald-50 px-1 text-[10px] font-medium text-emerald-700">{translate(r.payment_mode)}</span>
                             : r.status === "Cancelled" ? <span className="rounded bg-rose-50 px-1 text-[10px] font-medium text-rose-600">✕</span>
@@ -1198,8 +1601,9 @@ export default function POS() {
                             !!o.stale && "text-rose-800",
                           )}>
                           <span className="min-w-0 flex-1 truncate font-medium">{translate(o.label)}</span>
+                          <WaitingBadge n={waitingOn(o.name)} />
                           <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wide text-zinc-400">{translate(hint)}</span>
-                          <span className="shrink-0 tabular-nums text-xs font-semibold text-zinc-700">{cur()}{inr(o.order_total)}</span>
+                          <span className="shrink-0 tabular-nums text-xs font-semibold text-zinc-700">{cur()}{fmtAmount(o.order_total)}</span>
                         </button>
                       )
                     })
@@ -1267,6 +1671,7 @@ export default function POS() {
       </div>
 
       {error && <div className="shrink-0 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{translate(error)}</div>}
+      {stockNote && <div role="status" className="shrink-0 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">{stockNote}</div>}
       {printTip && (
         <div className="flex shrink-0 items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
           <span>
@@ -1286,6 +1691,7 @@ export default function POS() {
       {open.length > 0 && (
         <div className="shrink-0">
           <RunningStrip
+            waitingOn={waitingOn}
             open={open}
             selected={selected}
             onOpen={(name) => void openTab(name, { popup: true })}
@@ -1353,7 +1759,7 @@ export default function POS() {
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto p-3">
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3 xl:grid-cols-4 2xl:grid-cols-5">
-                {shownItems.map((it) => <MenuCard key={it.name} it={it} onAdd={() => addToCart(it)} />)}
+                {shownItems.map((it) => <MenuCard key={it.name} it={it} onAdd={() => tapItem(it)} />)}
                 {shownItems.length === 0 && (
                   <p className="col-span-full py-16 text-center text-sm text-zinc-400">{t("No matches.")}</p>
                 )}
@@ -1452,7 +1858,8 @@ export default function POS() {
                             <button key={b.order} type="button" onClick={() => { setChooser(null); void openTab(b.order) }}
                               className={"flex w-full items-center justify-between rounded-md border px-2 py-1.5 text-xs transition " + TILE[b.state]}>
                               <span className="font-medium">{translate(b.label)}</span>
-                              <span className="tabular-nums">{cur()}{inr(b.order_total)}</span>
+                              <WaitingBadge n={waitingOn(b.order)} />
+                              <span className="tabular-nums">{cur()}{fmtAmount(b.order_total)}</span>
                             </button>
                           ))}
                           <button type="button" onClick={() => { setChooser(null); newOrder(tile.table) }}
@@ -1536,8 +1943,8 @@ export default function POS() {
                 {t("Items")} · {cart.reduce((s, l) => s + l.qty, 0) + (detail?.items.filter((i) => !i.voided).length ?? 0)}
               </span>
               {cart.length > 0 && (
-                <button type="button" onClick={() => setCart([])}
-                  className="text-[11px] font-semibold text-zinc-500 hover:text-rose-600">
+                <button type="button" onClick={() => setCart([])} disabled={cart.some((l) => onItsWay(l.key))}
+                  className="text-[11px] font-semibold text-zinc-500 hover:text-rose-600 disabled:opacity-40">
                   {t("Clear new")}
                 </button>
               )}
@@ -1552,33 +1959,48 @@ export default function POS() {
               ) : (
                 <ul className="space-y-2 pb-3">
                   {cart.map((l) => (
-                    <li key={l.menu_item}
+                    <li key={l.key}
                       className="rounded-xl border border-zinc-200 bg-white p-3 shadow-sm">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
                           <div className="text-base font-bold leading-snug text-zinc-900">{l.item_name}</div>
+                          {l.group_ids.length > 0 && (
+                            <button type="button" onClick={() => editOptions(l)} disabled={onItsWay(l.key)}
+                              aria-label={t("Choices for {name}", { name: l.item_name })}
+                              className="mt-1 flex flex-wrap items-center gap-1 text-left text-xs disabled:opacity-40">
+                              {l.options.length > 0 ? groupsOf(l.group_ids).flatMap((g) => g.options.filter((o) => l.options.includes(o.name))).map((o) => (
+                                <span key={o.name} className="rounded bg-brand-50 px-1.5 py-0.5 font-semibold text-brand-700">{o.option_name}</span>
+                              )) : (
+                                <span className="font-semibold text-brand-700 underline">{t("Add options")}</span>
+                              )}
+                              <SlidersHorizontal className="size-3.5 text-zinc-400" aria-hidden />
+                            </button>
+                          )}
                           <div className="mt-1 text-sm font-semibold tabular-nums text-brand-700">
-                            {cur()}{inr(l.price)} × {l.qty} = {cur()}{inr(l.qty * l.price)}
+                            {cur()}{fmtAmount(unitOf(l))} × {l.qty} = {cur()}{fmtAmount(l.qty * unitOf(l))}
                           </div>
                         </div>
-                        <button type="button" onClick={() => setQty(l.menu_item, -l.qty)} aria-label={t("Remove")}
-                          className="grid size-9 shrink-0 place-items-center rounded-lg text-rose-500 hover:bg-rose-50">
+                        <button type="button" onClick={() => setQty(l.key, -l.qty)} aria-label={t("Remove")}
+                          disabled={onItsWay(l.key)}
+                          className="grid size-9 shrink-0 place-items-center rounded-lg text-rose-500 hover:bg-rose-50 disabled:opacity-40">
                           <Trash2 className="size-4" />
                         </button>
                       </div>
                       <div className="mt-2.5 flex items-center gap-2">
-                        <button type="button" onClick={() => setQty(l.menu_item, -1)} aria-label={translate("One less")}
-                          className="grid size-11 place-items-center rounded-lg border-2 border-zinc-300 bg-white text-zinc-800 hover:bg-zinc-50">
+                        <button type="button" onClick={() => setQty(l.key, -1)} aria-label={translate("One less")}
+                          disabled={onItsWay(l.key)}
+                          className="grid size-11 place-items-center rounded-lg border-2 border-zinc-300 bg-white text-zinc-800 hover:bg-zinc-50 disabled:opacity-40">
                           <Minus className="size-4" />
                         </button>
                         <span className="min-w-[2.25rem] text-center text-xl font-bold tabular-nums text-zinc-900">{l.qty}</span>
-                        <button type="button" onClick={() => setQty(l.menu_item, 1)} aria-label={translate("One more")}
-                          className="grid size-11 place-items-center rounded-lg bg-brand-600 text-white hover:bg-brand-700">
+                        <button type="button" onClick={() => setQty(l.key, 1)} aria-label={translate("One more")}
+                          disabled={onItsWay(l.key)}
+                          className="grid size-11 place-items-center rounded-lg bg-brand-600 text-white hover:bg-brand-700 disabled:opacity-40">
                           <Plus className="size-4" />
                         </button>
                         <input className="ms-auto min-w-0 flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-2.5 text-xs text-zinc-800 placeholder:text-zinc-400"
-                          placeholder={t("Notes")}
-                          value={l.instructions} onChange={(e) => setInstr(l.menu_item, e.target.value)} />
+                          placeholder={t("Notes")} disabled={onItsWay(l.key)}
+                          value={l.instructions} onChange={(e) => setInstr(l.key, e.target.value)} />
                       </div>
                     </li>
                   ))}
@@ -1594,6 +2016,28 @@ export default function POS() {
                         <li className="list-none rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800">
                           <span className="font-bold">{t("COMPLIMENTARY")}</span>
                           <span className="ms-1">{t("auth")}: {detail.nc_authorized_by}{detail.nc_note ? ` · ${detail.nc_note}` : ""}</span>
+                        </li>
+                      )}
+                      {!!detail.room_unverified && !detail.posted_to_folio && !detail.paid && detail.status !== "Cancelled" && (
+                        <li role="alert" className="list-none rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
+                          <p className="font-bold">{t("Room charge not verified")}</p>
+                          <p>{t("The guest gave only a room number and last name, not their stay link. Call the room to confirm the order before you charge it to the room.")}</p>
+                        </li>
+                      )}
+                      {detail.source === "QR" && detail.status === "Placed" && !detail.kot_fired && (
+                        <li className="list-none space-y-2 rounded-lg border border-brand-200 bg-brand-50 px-2.5 py-2 text-xs text-brand-800">
+                          <p className="font-semibold">{t("A guest sent this order from the QR menu. Check it, then accept it to send it to the kitchen.")}</p>
+                          {detail.notes && <p>{t("Guest note")}: {detail.notes}</p>}
+                          {detail.allergy_note && <p className="font-semibold text-rose-700">{t("Allergies")}: {detail.allergy_note}</p>}
+                          <div className="flex gap-2">
+                            <Button className="h-9 text-xs" disabled={busy} onClick={() => acceptGuestOrder()}>
+                              <Send className="size-3.5" />{t("Accept and send")}
+                            </Button>
+                            <Button variant="outline" className="h-9 text-xs" disabled={busy}
+                              onClick={() => { setCancelling(true); setVoiding(null); setSettling(false) }}>
+                              <Ban className="size-3.5" />{t("Decline")}
+                            </Button>
+                          </div>
                         </li>
                       )}
                       {splitMode && (
@@ -1616,6 +2060,11 @@ export default function POS() {
                               <div className={cn("text-[15px] font-bold text-zinc-900", !!it.voided && "line-through")}>
                                 {Math.round(it.qty)}× {it.item_name}
                               </div>
+                              {!!it.modifiers?.length && (
+                                <div className={cn("text-xs font-medium text-zinc-600", !!it.voided && "line-through")}>
+                                  {it.modifiers.map((m) => m.name).join(" · ")}
+                                </div>
+                              )}
                               {!it.voided && (
                                 <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-zinc-500">
                                   <span>
@@ -1636,7 +2085,7 @@ export default function POS() {
                             </div>
                           </div>
                           <div className="flex shrink-0 items-center gap-1">
-                            <span className="text-base font-bold tabular-nums text-zinc-900">{cur()}{inr(it.amount)}</span>
+                            <span className="text-base font-bold tabular-nums text-zinc-900">{cur()}{fmtAmount(it.amount)}</span>
                             {!splitMode && !it.voided && detail.status !== "Delivered" && detail.status !== "Cancelled" && (
                               it.kot_status === "New" ? (
                                 <button type="button" title={t("Remove (not sent to the kitchen)")}
@@ -1686,7 +2135,7 @@ export default function POS() {
           <div className="border-t border-zinc-200 bg-white px-3 py-2">
             <div className="mb-2 flex items-end justify-between gap-2">
               <div className="min-w-0 text-[11px] leading-snug text-zinc-500">
-                <div>{t("Subtotal")} {cur()}{inr2(taxable)}{gstAmt ? <> · {loc.tax_label} {cur()}{inr2(gstAmt)}</> : null}</div>
+                <div>{t("Subtotal")} {cur()}{fmtAmount(fig.subtotal - fig.discount)}{shown.levy ? <> · {levyLabel} {cur()}{fmtAmount(fig.levy)}</> : null}{shown.tax ? <> · {loc.tax_label} {cur()}{fmtAmount(fig.taxes[0])}</> : null}{showRounding ? <> · {t("Rounding")} {cur()}{fmtAmount(fig.rounding)}</> : null}</div>
                 {discOpen ? (
                   <span className="mt-1 flex items-center gap-1">
                     <input autoFocus className={inputCls + " !w-24 !py-0.5 text-xs"} placeholder={translate(`${cur()}`)} inputMode="numeric"
@@ -1698,15 +2147,15 @@ export default function POS() {
                   <button type="button" onClick={() => setDiscOpen(true)}
                     className="mt-0.5 inline-flex items-center gap-1 font-medium text-brand-700 hover:underline">
                     <Tag className="size-3" />
-                    {(selected && detail ? detail.discount_amount : disc) > 0
-                      ? `−${cur()}${inr(selected && detail ? detail.discount_amount : disc)}`
+                    {typedDiscount > 0
+                      ? `−${cur()}${fmtAmount(typedDiscount)}`
                       : t("Discount")}
                   </button>
                 )}
               </div>
               <div className="text-right">
                 <div className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">{t("Total")}</div>
-                <div className="text-[1.65rem] font-bold tabular-nums leading-none text-zinc-900">{cur()}{inr2(grand)}</div>
+                <div className="text-[1.65rem] font-bold tabular-nums leading-none text-zinc-900">{cur()}{fmtAmount(shown.total)}</div>
               </div>
             </div>
 
@@ -1785,13 +2234,13 @@ export default function POS() {
               )}
               <Button variant="outline"
                 className="h-11 flex-1 border-brand-300 bg-brand-50 text-sm font-semibold text-brand-800 hover:bg-brand-100"
-                disabled={busy || cart.length === 0}
+                disabled={busy || cart.length === 0 || !ready}
                 onClick={kotAction}>
                 <Send className="size-4" />
                 {selected ? t("KOT") : autoKot ? t("Send & print") : t("KOT")}
               </Button>
               <Button className="h-11 flex-[1.35] text-sm font-semibold"
-                disabled={busy || (selected ? !detail : cart.length === 0)}
+                disabled={busy || (selected ? !ready : cart.length === 0)}
                 onClick={proceedToPay}>
                 <Wallet className="size-4" />
                 {t("Settle")}
@@ -1803,6 +2252,7 @@ export default function POS() {
 
       {billsPopupOpen && (
         <OpenBillsPopup
+          waitingOn={waitingOn}
           open={open}
           selected={selected}
           detailLabel={detail ? orderLabel(detail) : selected || ""}
@@ -1810,8 +2260,8 @@ export default function POS() {
           detailKot={detail?.kot_no ?? null}
           detailNc={!!detail?.nc}
           lines={detail?.items || []}
-          grand={grand}
-          busy={busy}
+          grand={shown.total}
+          busy={busy || !ready}
           onSelect={(name) => void openTab(name, { popup: true })}
           onSettle={() => { setBillsPopupOpen(false); void proceedToPay() }}
           onClose={() => setBillsPopupOpen(false)}
@@ -1823,10 +2273,20 @@ export default function POS() {
         />
       )}
 
+      {asking && selected && detail && (
+        <UnsentDialog
+          items={unsent}
+          busy={busy}
+          onSend={() => void sendThenPay()}
+          onSkip={() => void skipThenPay()}
+          onBack={() => setAsking(false)}
+        />
+      )}
+
       {settling && selected && detail && (
         <SettleSheet
           subtitle={translate(orderLabel(detail))}
-          grandLabel={`${cur()}${inr2(grand)}`}
+          grandLabel={`${cur()}${fmtAmount(grand)}`}
           zeroLabel={`${cur()}0`}
           modes={posModes}
           busy={busy}
@@ -1847,6 +2307,10 @@ export default function POS() {
           onChargeToRoom={chargeToRoom}
           onSettleNc={settleNc}
           onClose={() => { setSettling(false); setSheetNc(false) }}
+          companyBill={
+            <CompanyBill property={getCurrentProperty()} outlet={outlet} busy={busy}
+              canApprove={!!detail.can_approve} onBill={billCompany} />
+          }
         />
       )}
 
@@ -1857,12 +2321,12 @@ export default function POS() {
             <div className="truncate text-[10px] font-semibold uppercase tracking-wide text-brand-700">
               {cart.length > 0
                 ? `+ ${cart[0].item_name}${cart[0].qty > 1 ? ` ×${cart[0].qty}` : ""}`
-                : translate("{v0} item{v1}{v2}", { v0: String(Math.round(billItemCount)), v1: String(billItemCount === 1 ? "" : "s"), v2: String(selected && detail ? ` · ${orderLabel(detail)}` : "") })}
+                : tn(Math.round(billItemCount), "{n} item", "{n} items") + (selected && detail ? ` · ${orderLabel(detail)}` : "")}
             </div>
-            <div className="text-lg font-bold tabular-nums">{cur()}{inr2(grand)}</div>
+            <div className="text-lg font-bold tabular-nums">{cur()}{fmtAmount(shown.total)}</div>
           </button>
           <Button variant="outline" className="h-11" onClick={() => setMobilePane("bill")}>{t("View bill")}</Button>
-          <Button className="h-11" disabled={busy || (selected ? !detail : cart.length === 0)} onClick={proceedToPay}>
+          <Button className="h-11" disabled={busy || (selected ? !ready : cart.length === 0)} onClick={proceedToPay}>
             <Wallet className="size-4" />{t("Settle")}
           </Button>
         </div>
@@ -1885,6 +2349,14 @@ export default function POS() {
         </div>
       )}
 
+      {/* the choices a dish asks for (milk, ice, extras) */}
+      {picking && (
+        <ModifierSheet title={picking.item_name} price={picking.price}
+          groups={groupsOf(picking.group_ids)} initial={picking.initial}
+          confirmLabel={picking.key ? t("Update") : t("Add to bill")}
+          onConfirm={chosen} onClose={() => setPicking(null)} />
+      )}
+
       {/* every past bill, on a wide screen of its own */}
       {historyOpen && outlet && (
         <OrderHistory outlet={outlet} onClose={() => setHistoryOpen(false)}
@@ -1893,7 +2365,7 @@ export default function POS() {
 
       {/* orders list and who the bill is for, over the till */}
       {panel && outlet && (
-        <PosSidePanel outlet={outlet} tab={panel} onTab={setPanel}
+        <PosSidePanel outlet={outlet} tab={panel} onTab={setPanel} waitingOn={waitingOn}
           onClose={() => setPanel(null)} refreshKey={panelKey}
           order={selected}
           draft={{
@@ -1933,8 +2405,9 @@ function RoomPicker({ rooms, value, onChange, onOpen, placeholder }: {
 }
 
 function RunningStrip({
-  open, selected, onOpen, onSeeAll,
+  open, selected, waitingOn, onOpen, onSeeAll,
 }: {
+  waitingOn: (order: string) => number
   open: OpenOrder[]
   selected: string | null
   onOpen: (name: string) => void
@@ -1964,9 +2437,10 @@ function RunningStrip({
               (selected === o.name ? " ring-2 ring-brand-600 ring-offset-1" : "")}>
             <span className="min-w-0 truncate text-xs font-bold">{translate(o.label)}</span>
             <span className="shrink-0 text-[10px] font-semibold tabular-nums opacity-80">
-              {cur()}{inr(o.order_total)}
+              {cur()}{fmtAmount(o.order_total)}
             </span>
-            <span className="hidden shrink-0 text-[10px] font-bold uppercase tracking-wide opacity-70 sm:inline">{tag}</span>
+            {waitingOn(o.name) ? <WaitingBadge n={waitingOn(o.name)} />
+              : <span className="hidden shrink-0 text-[10px] font-bold uppercase tracking-wide opacity-70 sm:inline">{tag}</span>}
           </button>
         )
       })}
@@ -2002,7 +2476,10 @@ function MenuCard({ it, onAdd }: { it: MenuItem; onAdd: () => void }) {
           <span className="line-clamp-2 text-sm font-semibold leading-snug text-zinc-900">{it.item_name}</span>
         </div>
         <div className="flex items-center justify-between gap-2">
-          <span className="text-sm font-bold tabular-nums text-zinc-800">{cur()}{inr(it.price)}</span>
+          <span className="text-sm font-bold tabular-nums text-zinc-800">
+            {cur()}{fmtAmount(it.price)}
+            {!!it.group_ids?.length && <SlidersHorizontal className="ms-1.5 inline size-3 text-zinc-400" aria-label="Options" />}
+          </span>
           <span className="grid size-8 place-items-center rounded-full bg-brand-50 text-brand-700 transition group-hover:bg-brand-600 group-hover:text-white">
             <Plus className="size-3.5" />
           </span>

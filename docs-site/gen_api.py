@@ -38,10 +38,16 @@ APP = os.path.join(HERE, "..", "kamra")
 # module -> (Postman folder, note)
 MODULES = [
     ("api", "Core (front desk, folios, guests, rooms)", ""),
+    ("card_surcharge", "Card surcharge (overseas cards)",
+     "The quote shown on the payment form. The payment itself (add_folio_payment with overseas_card) works the surcharge out again."),
     ("booking_requests", "Request to Book (accept / decline)", ""),
     ("pos", "Restaurant POS & kitchen", ""),
+    ("pos_refunds", "POS refunds (money back on a paid outlet bill)",
+     "Refunds need the approve right, or an approver's user and cashier PIN; AI agents are refused. A repeated idempotency_key pays once."),
     ("onboarding", "Setup checklist (finish setting up a property)", ""),
     ("rates", "Rates (rate calendar, what moves a rate)", "These explain a price; they never set one. The quote is the only source of a charge."),
+    ("rate_sheet", "Rate sheet (the Rate calendar as Excel)",
+     "Export prices and stay restrictions to .xlsx; import shows every change first, and writes all or none."),
     ("tickets", "Service tickets (assign, resolve, timeline)", ""),
     ("notifications", "Notification bell (what each department should know)",
      "Each person sees only the modules their roles open; their own actions are left out."),
@@ -50,17 +56,25 @@ MODULES = [
     ("printing", "Kitchen printers (routing, print stations, print queue)", ""),
     ("laundry", "Laundry (housekeeping)", ""),
     ("housekeeping", "Housekeeping (room status cases, inspection pass rate)", "Each part is behind its Housekeeping setting; switched off, the endpoints refuse or report enabled: false."),
+    ("room_assets", "Room assets (rooms x items sheet, housekeeping counts, missing items at checkout)",
+     "Items carry no price: the desk types the amount when it charges a missing item, and the charge posts through post_stay_charge."),
     ("banquet", "Banquets (functions, quotations, event orders)", ""),
     ("recreation", "Recreation (gym, pool, spa: visits, memberships, bookings, passes)",
      "Walk-in and membership money goes in the till with a receipt; a guest's paid access is on the folio."),
+    ("recreation_reports", "Recreation reports (attendance, utilisation, revenue, memberships, visit history)",
+     "Each money line names its receipt or the guest folio it was posted to."),
     ("migrate", "Migration (CSV import)", ""),
     ("golive", "Go-live data (companies, opening balances, reconciliation)", ""),
     ("inventory", "Inventory & recipes", ""),
     ("menu_import", "Menu bulk import", ""),
     ("id_documents", "Guest ID documents", ""),
     ("crs", "Central reservations (chain)", ""),
+    ("channel_manager", "Channel manager (mapping, ARI push, rate parity, content push)",
+     "Rate parity and content push work where the provider has an API for them (Channex); the others answer supported: false."),
     ("guest_booking", "AI guest booking (guest.booking scope)",
      "Only a service account with the guest.booking scope may call these; it sees only the bookings it made."),
+    ("guest_inbox", "Guest reviews and channel messages (through the channel manager)",
+     "Channex only today. A review reply is drafted by draft_review_reply and sent only by send_review_reply, which the Kamra Agent may not call."),
     ("dashboards", "Dashboards", ""),
     ("reports", "Reports", ""),
     ("audit_report", "Night audit report (day, MTD, YTD)", "Read only. Food and beverage come from the restaurant bills; the year starts where the country pack says."),
@@ -68,9 +82,13 @@ MODULES = [
      "Whitelisted datasets only - no Desk Query Reports or free SQL. "
      "Saved definitions live on Kamra Custom Report; staff use Finance → Reports."),
     ("ledger", "Ledgers (trial balance, city ledger / AR, FX desk)", ""),
+    ("folio_tabs", "Folio notes, documents and audit",
+     "Documents are Frappe Files attached to the Folio: upload them with Frappe's upload_file (doctype Folio, is_private 1)."),
     ("credit", "Company credit (payment terms, credit limit, overdue check)",
      "Credit control is enforced inside check_out, create_booking and city_ledger_transfer; these endpoints explain and configure it."),
     ("statements", "Company statements (print, email; daily payment reminders)", ""),
+    ("guest_outreach", "Post-stay and come-back messages (review list)",
+     "Only guests who agreed to marketing; one message per guest, kind and stay. Approving a draft sends it."),
     ("receivables", "Accounts receivable (account setup, invoices on an account, transfers)",
      "Bills land on the city ledger above; credit control runs on every new invoice."),
     ("payables", "Accounts payable (vendors, supplier bills, approval, payments)",
@@ -82,6 +100,8 @@ MODULES = [
     ("night_audit", "Night audit (End of Day checklist, audit pack)", ""),
     ("agents_api", "Activity ledger", ""),
     ("settings", "Settings hub (module settings)", ""),
+    ("desk_extras", "Desk extras (turnaways, house accounts, loyalty points, express check-out)",
+     "Each is refused while its setting is off (Settings > Front Desk > Desk extras)."),
     ("languages", "UI languages (which languages sign-in, staff and guests are offered)",
      "The list is the whole site. English stays on. Nothing saved means every shipped language is on."),
     ("rooms", "Rooms (room board, room detail and history, insights)",
@@ -145,6 +165,20 @@ def literal(node):
         return None
 
 
+def perm_roles(doctype, ptype):
+    """Default roles for a permission type: the doctype JSON's DocPerm."""
+    import os
+    slug = doctype.replace(" ", "_").lower()
+    path = os.path.join(os.path.dirname(__file__), "..", "kamra", "kamra", "doctype",
+                        slug, slug + ".json")
+    try:
+        with open(path) as f:  # nosemgrep: frappe-security-file-traversal -- path is derived from the app source tree, not from user input
+            perms = json.load(f).get("permissions", [])
+    except OSError:
+        return []
+    return [p["role"] for p in perms if p.get(ptype) and not p.get("permlevel")]
+
+
 def decorators(fn):
     """(is_whitelisted, allow_guest, methods, roles)"""
     wl = guest = False
@@ -160,6 +194,10 @@ def decorators(fn):
                         guest = True
                     if kw.arg == "methods":
                         methods = literal(kw.value) or methods
+        elif name.endswith("require_perm") and isinstance(d, ast.Call):
+            dt, pt = (literal(a) for a in d.args[:2])
+            # the permission, then who holds it by default (Role Permission Manager)
+            roles = [f"{dt}: {pt}", *perm_roles(dt, pt)]
         elif name.endswith("require_roles") and isinstance(d, ast.Call):
             roles = [literal(a) for a in d.args if literal(a)]
         elif name.endswith("require_it_admin"):
@@ -265,7 +303,10 @@ Content-Type: application/json
             badge = " <Badge type='tip' text='public' />" if e["guest"] else ""
             out.append(f"### `kamra.{e['module']}.{e['name']}`{badge}\n")
             meta = [f"**{e['method']}**"]
-            if e["roles"]:
+            if e["roles"] and ": " in e["roles"][0]:
+                meta.append(f"permission: `{e['roles'][0]}`")
+                meta.append("default roles: " + ", ".join(f"`{r}`" for r in e["roles"][1:]))
+            elif e["roles"]:
                 meta.append("roles: " + ", ".join(f"`{r}`" for r in e["roles"]))
             out.append(" · ".join(meta) + "\n")
             if e["doc"]:
