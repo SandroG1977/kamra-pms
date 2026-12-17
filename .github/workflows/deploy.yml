@@ -44,6 +44,7 @@ jobs:
           npm run i18n:check
           npm run languages:check
           npm run guest-count:check
+          npm run weekdays:check
           npm run build
 
       - name: Verificar referencia de assets de producción
@@ -59,7 +60,7 @@ jobs:
       - name: Verificar sintaxis Python e integridad de DocTypes
         run: |
           python3 -c "import ast, glob, sys; [ast.parse(open(f).read()) for f in glob.glob('kamra/**/*.py', recursive=True)]"
-          python3 -m unittest scripts/test_contract_check.py kamra.tests.test_ui_language_logic
+          python3 -m unittest kamra/tests/test_pricing_weekdays.py scripts/test_contract_check.py kamra.tests.test_ui_language_logic
           echo "✅ Todos los módulos Python y contratos de Kamra/UnitHOS validan sin errores."
 
   # ==============================================================================

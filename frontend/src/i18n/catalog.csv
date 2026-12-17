@@ -2472,6 +2472,7 @@ Days ahead,Days ahead,الأيام القادمة,Días por delante,Dias à fren
 days before,days before,أيام قبل,días antes,dias antes,天前,,,translated
 Days before arrival,Days before arrival,الأيام قبل الوصول,Días antes de la llegada,Dias antes da chegada,到店前天数,,,translated
 Days in the sheet,Days in the sheet,الأيام في الجدول,Días en la hoja,Dias na planilha,表格天数,components/RateSheet.tsx,,translated
+Days of week,Days of week,,Días de la semana,Dias da semana,,,,needs_translation
 "Days of week (e.g. fri, sat)","Days of week (e.g. fri, sat)","أيام الأسبوع (مثل fri, sat)","Días de la semana (p. ej., fri, sat)","Dias da semana (por exemplo, sex, sab)","星期（例如 fri, sat）",,,translated
 Days overdue,Days overdue,أيام التأخير,Días de retraso,Dias de atraso,逾期天数,,,translated
 Days sales outstanding (DSO),Days sales outstanding (DSO),متوسط أيام التحصيل (DSO),Días de cobro (DSO),Prazo médio de recebimento (DSO),应收账款周转天数（DSO）,,,translated
@@ -2897,7 +2898,7 @@ Every action is recorded in the Activity Log.,Every action is recorded in the Ac
 Every arrival for this day already has a room.,Every arrival for this day already has a room.,كل وصول لهذا اليوم لديه غرفة بالفعل.,Cada llegada para este día ya tiene una habitación.,Cada chegada para este dia já tem quarto.,本日所有到店宾客均已分配客房。,screens/TapeChart.tsx,,translated
 Every arrival is checked in.,Every arrival is checked in.,كل الواصلين سجّلوا الدخول.,Todas las llegadas tienen su entrada registrada.,Todas as chegadas fizeram check-in.,所有到店宾客均已入住。,screens/EndOfDayWizard.tsx,,translated
 Every bill is settled. Clean floor.,Every bill is settled. Clean floor.,كل الفواتير مسددة. لا شيء معلق.,Todas las cuentas están liquidadas.,Todas as faturas foram liquidadas. Operação zerada.,所有账单均已结清，营业区已无未结账单。,screens/PosDashboard.tsx,,translated
-Every day,Every day,كل يوم,Todos los días,Todos os dias,每天,screens/RecreationSpa.tsx,,translated
+Every day,Every day,كل يوم,Todos los días,Todos os dias,每天,components/ResourceScreen.tsx; screens/RecreationSpa.tsx,,translated
 Every departure is checked out.,Every departure is checked out.,كل المغادرين سجّلوا الخروج.,Todas las salidas están registradas.,Todas as saídas estão com check-out realizado (checked out).,所有离店宾客均已退房。,screens/EndOfDayWizard.tsx,,translated
 Every detail on one screen,Every detail on one screen,كل التفاصيل في شاشة واحدة,Todos los detalles en una pantalla,Todos os detalhes em uma tela,一屏看清全部细节,components/AgentGuide.tsx,,translated
 Every dish already matches today's prices.,Every dish already matches today's prices.,كل الأطباق مطابقة لأسعار اليوم.,Todos los platos ya tienen costos actualizados con los precios de hoy.,Cada prato já corresponde aos preços de hoje.,所有菜品成本均已按今日食材价格计算。,screens/BanquetCatalogue.tsx,,translated
@@ -4049,6 +4050,9 @@ Leave blank to skip,Leave blank to skip,اتركه فارغاً للتخطي,Dej
 Leave empty for now.,Leave empty for now.,اتركه فارغًا للوقت الحالي.,Déjelo vacío para usar ahora.,Deixe em branco para usar agora.,留空表示现在。,screens/Inventory.tsx,,translated
 Leave off to share access yourself.,Leave off to share access yourself.,اتركه معطلا لمشاركة الوصول بنفسك.,Deje esta opción desactivada si desea compartir el acceso personalmente.,Deixe para compartilhar o acesso você mesmo.,关闭则自行分享访问权限。,screens/settings/AccessPages.tsx,,translated
 Leave POS,Leave POS,مغادرة POS,Salir del punto de venta,Sair do PDV,退出餐饮收银,screens/POS.tsx,,translated
+Leave unchecked for every day,Leave unchecked for every day,,Dejar sin marcar para todos los días,Deixe desmarcado para todos os dias,,,,needs_translation
+Leave unchecked for every day. Add another restriction for other days,Leave unchecked for every day. Add another restriction for other days,,Dejar sin marcar para todos los días. Agregá otra restricción para otros días,Deixe desmarcado para todos os dias. Adicione outra restrição para outros dias,,,,needs_translation
+Leave unchecked for every day. Lets a weekend floor sit above the midweek one,Leave unchecked for every day. Lets a weekend floor sit above the midweek one,,Dejar sin marcar para todos los días. Permite fijar un mínimo más alto los fines de semana,Deixe desmarcado para todos os dias. Permite definir um mínimo maior para fins de semana,,,,needs_translation
 Leave without saving your changes?,Leave without saving your changes?,المغادرة دون حفظ التغييرات؟,¿Salir sin guardar los cambios?,Sair sem salvar suas alterações?,不保存更改就离开？,screens/settings/SettingsHub.tsx,,translated
 Leaves {when},Leaves {when},يغادر {when},Salida: {when},Folhas {when},{when} 离店,screens/Today.tsx,when,translated
 Leaving early,Leaving early,مغادرة مبكرة,Salida anticipada,Saída antecipada,提前离店,components/CheckOutDialog.tsx,,translated
@@ -6920,6 +6924,7 @@ Sleeps up to {guests},Sleeps up to {guests},السعة: حتى {guests},Huésped
 Sleeps up to {n},Sleeps up to {n},السعة: حتى {n},Adultos: hasta {n},Acomoda até {n},最多可住 {n} 人,screens/PublicListing.tsx,n,translated
 Slot,Slot,الفترة الزمنية,Franja horaria,Slot,时段,,,translated
 "Small parties pay the house rate on these dates, as on a weekend","Small parties pay the house rate on these dates, as on a weekend",تدفع المجموعات الصغيرة سعر العقار الكامل في هذه التواريخ، كما في عطلة نهاية الأسبوع,"Los grupos pequeños pagan la tarifa de la unidad completa en estas fechas, como ocurre los fines de semana","Grupos pequenos pagam a tarifa integral da casa nestas datas, como em finais de semana",小团队在这些日期按酒店标准房价计费，与周末相同,,,translated
+Small-group days,Small-group days,,Días para grupos pequeños,Dias para grupos pequenos,,,,needs_translation
 "Small-group days (e.g. sun, mon, tue, wed, thu)","Small-group days (e.g. sun, mon, tue, wed, thu)","أيام المجموعات الصغيرة (مثل sun, mon, tue, wed, thu)","Días para grupos pequeños (p. ej., sun, mon, tue, wed, thu)","Dias para pequenos grupos (por exemplo, domingo, segunda, terça, quarta, quinta)","小团队日（例如 sun, mon, tue, wed, thu）",,,translated
 Small-group price / adult,Small-group price / adult,سعر المجموعة الصغيرة / بالغ,Tarifa de grupo pequeño / adulto,Preço para grupos pequenos/adulto,小团队每位成人价格,,,translated
 Small-group rate needs the whole stay,Small-group rate needs the whole stay,يُطبق سعر المجموعة الصغيرة فقط إذا شمل الإقامة كاملة,Aplicar tarifa de grupo pequeño solo si cubre toda la estancia,A tarifa para grupos pequenos requer toda a estadia,小团队房价须适用于全部住宿日期,,,translated
