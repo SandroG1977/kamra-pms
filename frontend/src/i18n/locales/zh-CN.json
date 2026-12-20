@@ -2298,7 +2298,7 @@
   "Enter 1-99%, or a {cur} amount under the line's {cur}{amount} (before GST).": "输入 1-99%，或低于该行 {cur}{amount} 的 {cur} 金额（GST 前）。",
   "Enter a rate": "输入房价",
   "Enter the amount received.": "输入实收金额。",
-  "Enter the email or username for your Kamra account. If it is registered, we will send a reset link.": "输入 Kamra 账号的邮箱或用户名。若已注册，我们将发送重置链接。",
+  "Enter the email or username for your UnitHOS PMS account. If it is registered, we will send a reset link.": "输入 UnitHOS PMS 账号的邮箱或用户名。若已注册，我们将发送重置链接。",
   "Enter this pairing code in the app. It works once, for 10 minutes.": "在应用中输入此配对码。仅可使用一次，有效期 10 分钟。",
   "Enter your current password, then the new one twice.": "输入当前密码，再输入两次新密码。",
   "Enter your PIN to continue": "输入 PIN 继续",

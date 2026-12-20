@@ -177,18 +177,18 @@ export default function Login(props: { onSuccess: () => void }) {
         </form>
         ) : (
         <form
-          className="space-y-3 rounded border border-[#E2E8F0] bg-[#ffffff] p-6"
+          className="space-y-3 rounded-xl border border-[#1e293b] bg-[#0d1522] p-6 shadow-xl"
           onSubmit={(e) => {
             e.preventDefault()
             sendReset()
           }}
         >
-          <h1 className="text-base font-semibold text-[#1C3F38]">{t("Reset password")}</h1>
-          <p className="text-sm text-[#6f7a71]">
-            {t("Enter the email or username for your Kamra account. If it is registered, we will send a reset link.")}
+          <h1 className="text-base font-semibold text-white">{t("Reset password")}</h1>
+          <p className="text-sm text-zinc-400">
+            {t("Enter the email or username for your UnitHOS PMS account. If it is registered, we will send a reset link.")}
           </p>
           <label className="block">
-            <span className="mb-1 block text-xs font-medium text-[#3f4941]">
+            <span className="mb-1 block text-xs font-medium text-zinc-300">
               {t("Email or username")}
             </span>
             <input
@@ -206,18 +206,18 @@ export default function Login(props: { onSuccess: () => void }) {
           </label>
 
           {error && (
-            <div className="rounded border border-[#ffdad6] bg-[#fff8f7] px-3 py-2 text-sm text-[#93000a]">
+            <div className="rounded border border-red-500/30 bg-red-950/40 px-3 py-2 text-sm text-red-200">
               {translate(error)}
             </div>
           )}
           {resetSent && (
-            <div className="rounded border border-[#bbf7d0] bg-[#f0fdf4] px-3 py-2 text-sm text-[#166534]">
+            <div className="rounded border border-emerald-500/30 bg-emerald-950/40 px-3 py-2 text-sm text-emerald-200">
               {t("If this email is registered with us, we have sent password reset instructions to it. Please check your inbox.")}
             </div>
           )}
 
           <Button
-            className="w-full justify-center rounded bg-[#1E7B4F] py-2 text-white hover:bg-[#00613a]"
+            className="w-full justify-center rounded bg-[#1ea6da] py-2 text-white hover:bg-[#1789b8] focus-visible:outline-[#1ea6da]"
             disabled={busy || !usr.trim() || resetSent}
             type="submit"
           >
@@ -225,7 +225,7 @@ export default function Login(props: { onSuccess: () => void }) {
           </Button>
           <button
             type="button"
-            className="w-full text-center text-sm text-[#6f7a71] hover:text-[#1E7B4F]"
+            className="w-full text-center text-sm text-zinc-400 hover:text-[#1ea6da]"
             onClick={() => {
               setMode("sign-in")
               setError(null)
