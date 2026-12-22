@@ -584,6 +584,20 @@ TOOLS = {
 		"guest_search",
 		"Find a guest profile by name or phone (returning guests, VIPs).",
 		{"q": {"type": "string"}}, False, False),
+	"update_guest_name": (
+		"update_guest_name",
+		"Correct or update a guest's name in place on an existing reservation or guest profile "
+		"(works before and after check-in, syncs linked stays and folios). Pass reservation or guest, "
+		"plus the corrected guest_name.",
+		{
+			"guest_name": {"type": "string"},
+			"reservation": {"type": "string"},
+			"guest": {"type": "string"},
+			"reason": {"type": "string"},
+		},
+		False,
+		True,
+	),
 	"check_in": (
 		"check_in",
 		"Check a reservation in (optionally into a specific room).",
@@ -1148,7 +1162,7 @@ TOOL_CHANNELS = {
 	"frontdesk": {
 		"front_desk_today", "find_reservations", "stay_detail", "check_in",
 		"checkout_context", "check_out", "get_folio", "post_charge", "record_payment",
-		"guest_search", "move_room", "room_move_preview"
+		"guest_search", "move_room", "room_move_preview", "update_guest_name"
 	}
 }
 
