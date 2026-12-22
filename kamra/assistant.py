@@ -496,6 +496,7 @@ TOOLS = {
 		 "rate_plan": RATE_PLAN_PARAM,
 		 "agreed_rate": {"type": "number", "description": "Optional nightly rate explicitly agreed by staff (overrides card/package pricing)."},
 		 "override_package": {"type": "boolean", "description": "Set true only after staff explicitly confirmed booking outside a closed holiday package and provided agreed_rate."},
+		 "package_override_reason": {"type": "string", "description": "Optional audit reason when overriding a closed holiday package."},
 		 "company": {"type": "string"},
 		 "booked_by_name": {"type": "string"},
 		 "booked_by_phone": {"type": "string"}, **DAY_USE_PARAMS}, True, True),
