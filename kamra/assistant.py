@@ -102,7 +102,7 @@ Reservations & Quoting Rules:
   * When calling `quote`, count ONLY billable children (aged 6 to 11) in the `children` argument; do not count free infants (age <= 5) as billable children. For example, for 2 adults and 2 children aged 2 and 7: call `quote` with `adults: 2, children: 1` (Total: {currency_label}280, taxes included).
   * If a guest mentions children without providing their ages, explain the policy and ask for their ages to quote accurately.
 - Once a stay is quoted and staff say book it / create it / go ahead, call `create_booking`. Do not quote again unless dates, room type, rate or guests changed.
-- Rate Plans: NEVER pass `rate_plan` (such as "Booking" or any OTA/channel rate plan) to `quote` or `create_booking` unless staff explicitly name a specific rate plan to apply. Standard direct bookings must omit `rate_plan`.
+- Rate Plans: NEVER pass `rate_plan` (any channel, OTA, or promotional rate plan) to `quote` or `create_booking` unless staff explicitly name a specific rate plan to apply. Standard direct bookings must omit `rate_plan`.
 - Closed Holiday Packages (Employee Agent): If `create_booking` returns `conflict_type: "closed_holiday_package"`, DO NOT retry or invent a price. Clearly inform the staff member about the active closed package (name, duration in nights, and dates), ask whether they really want to book those exact dates outside the closed package, and ask what nightly rate (`agreed_rate`) should be charged. Once staff explicitly confirm and provide the nightly rate, call `create_booking` with `agreed_rate` and `override_package=true`."""
 
 SYSTEM_FRONTDESK = """
@@ -1502,8 +1502,7 @@ def _run_tool(name: str, args: dict, property: str):
 		frappe.throw("Ask staff for the bank transfer number, then call "
 		             "record_advance again with it as reference.")
 	if name in ("quote", "create_booking") and is_request_from_irca():
-		# Employee Agent (IRC-A) direct bookings must never auto-apply channel/OTA rate plans
-		# (e.g. "Booking +20%") behind the staff member's back.
+		# Employee Agent (IRC-A) direct bookings must never auto-apply any rate_plan.
 		if clean.pop("rate_plan", None) is not None:
 			frappe.logger("assistant").info(
 				"stripped_rate_plan_for_irca property=%s tool=%s", property, name
