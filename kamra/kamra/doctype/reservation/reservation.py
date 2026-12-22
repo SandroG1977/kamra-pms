@@ -514,8 +514,13 @@ class Reservation(Document):
 		# Season that already prices those nights.
 		from kamra.pricing import stay_season_rules
 
+		ignore_pkg = bool(
+			getattr(self.flags, "override_package_min_nights", False)
+			and flt(self.get("agreed_rate")) > 0
+		)
 		rules = stay_season_rules(self.property, self.check_in_date,
-		                          self.check_out_date, self.room_type)
+		                          self.check_out_date, self.room_type,
+		                          ignore_holiday_package=ignore_pkg)
 		if rules["minimum_nights"] > nights:
 			frappe.throw(
 				_("{0} needs a stay of at least {1} nights.").format(

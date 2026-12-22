@@ -1012,7 +1012,8 @@ def room_displayed_rate(property: str, net, gst, *,
 
 
 def stay_season_rules(property: str, check_in, check_out,
-                      room_type: str | None = None) -> dict:
+                      room_type: str | None = None,
+                      ignore_holiday_package: bool = False) -> dict:
 	"""The strictest season rules a stay runs into.
 
 	Peak dates carry more than a price: New Year wants a two-night minimum,
@@ -1058,7 +1059,7 @@ def stay_season_rules(property: str, check_in, check_out,
 			if s.is_holiday and not holiday:
 				holiday = s.season_name
 
-	pkg = active_holiday_package(property, check_in, check_out, room_type)
+	pkg = None if ignore_holiday_package else active_holiday_package(property, check_in, check_out, room_type)
 	if pkg:
 		pkg_nights = int(getattr(pkg, "package_nights", None) or getattr(pkg, "minimum_nights", None) or 1)
 		if pkg_nights > min_nights:
@@ -1513,7 +1514,8 @@ def quote(
 	small_ok = small_group_allows_stay(rt, check_in_date, check_out_date)
 	# holiday dates can charge a small party the house rate, as a weekend does
 	stay_rules = stay_season_rules(property, check_in_date, check_out_date,
-	                               room_type)
+	                               room_type,
+	                               ignore_holiday_package=bool(agreed_rate))
 	if stay_rules["no_small_group"]:
 		small_ok = False
 

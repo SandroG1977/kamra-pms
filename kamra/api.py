@@ -9575,7 +9575,9 @@ def create_booking(property: str, room_type: str, check_in_date: str,
                    ota_commission_pct: float | None = None,
                    marketing_consent: int = 0,
                    market_segment: str | None = None,
-                   night_prices=None):
+                   night_prices=None,
+                   agreed_rate: float | None = None,
+                   override_package: int | bool = 0):
 	"""One-call booking: attach to an existing guest profile when given,
 	else reuse a profile whose phone and full name both match (a
 	blacklisted phone always resolves to its profile) / create one.
@@ -9803,6 +9805,28 @@ def create_booking(property: str, room_type: str, check_in_date: str,
 		# priced by the engine like any agreed rate
 		from kamra.group_blocks import group_rate
 		doc.agreed_rate = group_rate(doc.group_booking, doc.room_type)
+
+	if agreed_rate not in (None, ""):
+		try:
+			agreed_val = float(agreed_rate)
+		except (TypeError, ValueError):
+			frappe.throw(_("agreed_rate must be a valid positive number."))
+		if agreed_val < 0:
+			frappe.throw(_("agreed_rate cannot be negative."))
+		if agreed_val > 0 and not via and not doc.get("group_booking"):
+			if typed:
+				frappe.throw(_("agreed_rate cannot be combined with night_prices."))
+			doc.agreed_rate = agreed_val
+
+	override_pkg_flag = (
+		override_package.strip().lower() in ("1", "true", "yes", "sim", "si")
+		if isinstance(override_package, str)
+		else bool(override_package)
+	)
+	if override_pkg_flag:
+		if flt(doc.get("agreed_rate")) <= 0:
+			frappe.throw(_("Overriding a closed holiday package requires a positive nightly rate (agreed_rate)."))
+		doc.flags.override_package_min_nights = True
 
 	# Booking a party above the room's capacity is a decision someone makes
 	# by arrangement; the reason is what records who agreed it, and the

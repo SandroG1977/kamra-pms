@@ -101,7 +101,9 @@ Reservations & Quoting Rules:
   * Children 12 and older pay the adult supplement ({currency_label}80/night).
   * When calling `quote`, count ONLY billable children (aged 6 to 11) in the `children` argument; do not count free infants (age <= 5) as billable children. For example, for 2 adults and 2 children aged 2 and 7: call `quote` with `adults: 2, children: 1` (Total: {currency_label}280, taxes included).
   * If a guest mentions children without providing their ages, explain the policy and ask for their ages to quote accurately.
-- Once a stay is quoted and staff say book it / create it / go ahead, call `create_booking`. Do not quote again unless dates, room type, rate or guests changed."""
+- Once a stay is quoted and staff say book it / create it / go ahead, call `create_booking`. Do not quote again unless dates, room type, rate or guests changed.
+- Rate Plans: NEVER pass `rate_plan` (such as "Booking" or any OTA/channel rate plan) to `quote` or `create_booking` unless staff explicitly name a specific rate plan to apply. Standard direct bookings must omit `rate_plan`.
+- Closed Holiday Packages (Employee Agent): If `create_booking` returns `conflict_type: "closed_holiday_package"`, DO NOT retry or invent a price. Clearly inform the staff member about the active closed package (name, duration in nights, and dates), ask whether they really want to book those exact dates outside the closed package, and ask what nightly rate (`agreed_rate`) should be charged. Once staff explicitly confirm and provide the nightly rate, call `create_booking` with `agreed_rate` and `override_package=true`."""
 
 SYSTEM_FRONTDESK = """
 Front Desk & Billing Rules:
@@ -480,7 +482,10 @@ TOOLS = {
 	"create_booking": (
 		"create_booking",
 		"Book a stay. Quote first; confirm the total with staff before calling. "
-		"Room type / meal plan / rate plan take the id, code or exact name. "
+		"Room type / meal plan take the id, code or exact name. "
+		"Do NOT pass `rate_plan` for direct staff bookings unless explicitly requested. "
+		"If the dates overlap a closed Holiday Package without covering the full package nights, "
+		"confirm with staff and pass `agreed_rate` (nightly rate) + `override_package=true` once staff provide the nightly rate. "
 		"Call it once per room: a repeat returns the existing booking "
 		"(idempotent_replay) instead of booking twice. For several identical "
 		"rooms, call it once per room in the same reply.",
@@ -489,6 +494,8 @@ TOOLS = {
 		 "phone": {"type": "string"}, "adults": {"type": "integer"},
 		 "children": {"type": "integer"}, "meal_plan": MEAL_PLAN_PARAM,
 		 "rate_plan": RATE_PLAN_PARAM,
+		 "agreed_rate": {"type": "number", "description": "Optional nightly rate explicitly agreed by staff (overrides card/package pricing)."},
+		 "override_package": {"type": "boolean", "description": "Set true only after staff explicitly confirmed booking outside a closed holiday package and provided agreed_rate."},
 		 "company": {"type": "string"},
 		 "booked_by_name": {"type": "string"},
 		 "booked_by_phone": {"type": "string"}, **DAY_USE_PARAMS}, True, True),
@@ -1403,6 +1410,72 @@ def _with_money_text(data, property: str, currency: str):
 _AGENT_VIEW = {"night_audit_precheck": _audit_for_agent, "front_desk_today": _desk_for_agent}
 
 
+def _check_closed_package_conflict(
+	property: str,
+	room_type: str | None,
+	check_in_date: str | None,
+	check_out_date: str | None,
+) -> dict | None:
+	"""For Employee Agent (IRC-A) bookings: detect when requested dates touch an active
+	closed Holiday Package without covering the full package nights inside its window,
+	so the employee is asked to confirm and specify the nightly rate (`agreed_rate`)."""
+	if not (check_in_date and check_out_date):
+		return None
+	try:
+		from frappe.utils import date_diff
+		from kamra.booking_refs import resolve_room_type
+		from kamra.pricing import active_holiday_package
+
+		resolved_rt = resolve_room_type(property, room_type) if room_type else None
+		pkg = active_holiday_package(property, check_in_date, check_out_date, resolved_rt)
+		if not pkg:
+			return None
+
+		pkg_nights = int(getattr(pkg, "package_nights", None) or getattr(pkg, "minimum_nights", None) or 1)
+		requested_nights = int(date_diff(check_out_date, check_in_date) or 0)
+		if requested_nights <= 0:
+			return None
+
+		pkg_start = getdate(pkg.start_date)
+		pkg_end = getdate(pkg.end_date)
+		nights_inside = sum(
+			1 for i in range(requested_nights)
+			if pkg_start <= getdate(add_days(check_in_date, i)) <= pkg_end
+		)
+
+		if requested_nights < pkg_nights or nights_inside < pkg_nights:
+			return {
+				"created": False,
+				"conflict": True,
+				"conflict_type": "closed_holiday_package",
+				"package": pkg.name,
+				"package_name": pkg.package_name,
+				"package_nights": pkg_nights,
+				"package_start_date": str(pkg.start_date),
+				"package_end_date": str(pkg.end_date),
+				"requested_check_in": str(check_in_date),
+				"requested_check_out": str(check_out_date),
+				"requested_nights": requested_nights,
+				"nights_inside_package": nights_inside,
+				"message": (
+					f"There is an active closed Holiday Package '{pkg.package_name}' "
+					f"({pkg_nights} nights, {pkg.start_date} to {pkg.end_date}) covering these dates, "
+					f"while the requested stay ({check_in_date} to {check_out_date}, {requested_nights} night(s)) "
+					f"does not cover the full {pkg_nights}-night closed package. "
+					"Do NOT create the booking yet. Ask the employee to confirm whether they really "
+					"want to book those requested dates outside the closed package and ask for the "
+					"nightly rate (valor da diária) to charge."
+				),
+			}
+		return None
+	except Exception as e:
+		frappe.logger("assistant").error(
+			"closed_package_check_failed property=%s room_type=%s check_in=%s check_out=%s error=%s",
+			property, room_type, check_in_date, check_out_date, e, exc_info=True,
+		)
+		return None
+
+
 @traceable(run_type="tool")
 def _run_tool(name: str, args: dict, property: str):
 	try:
@@ -1428,7 +1501,31 @@ def _run_tool(name: str, args: dict, property: str):
 	        and not clean.get("reference")):
 		frappe.throw("Ask staff for the bank transfer number, then call "
 		             "record_advance again with it as reference.")
+	if name in ("quote", "create_booking") and is_request_from_irca():
+		# Employee Agent (IRC-A) direct bookings must never auto-apply channel/OTA rate plans
+		# (e.g. "Booking +20%") behind the staff member's back.
+		if clean.pop("rate_plan", None) is not None:
+			frappe.logger("assistant").info(
+				"stripped_rate_plan_for_irca property=%s tool=%s", property, name
+			)
 	if name == "create_booking":
+		if is_request_from_irca():
+			try:
+				agreed_val = float(clean.get("agreed_rate") or 0)
+			except (TypeError, ValueError):
+				agreed_val = 0.0
+			if agreed_val > 0:
+				clean["override_package"] = True
+			else:
+				clean.pop("override_package", None)
+				conflict = _check_closed_package_conflict(
+					property,
+					clean.get("room_type"),
+					clean.get("check_in_date"),
+					clean.get("check_out_date"),
+				)
+				if conflict:
+					return conflict
 		# A model-made key reads as "a second identical room on purpose" and
 		# switches the duplicate guard off, so the chat never passes one. The
 		# same booking twice in ONE turn is deliberate ("book two rooms"); in a
