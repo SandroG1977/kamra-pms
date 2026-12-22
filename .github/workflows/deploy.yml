@@ -1,19 +1,36 @@
 name: CI/CD UnitHOS PMS (Frappe)
 
+# Manual-only on the fork so pushes do not trigger unwanted upstream/fork runs.
+# Builds the multi-app Frappe image (payments + kamra-pms + unithos-crm) on
+# GitHub's runner, pushes it to GHCR, and updates the VPS via lightweight
+# docker pull + backup + recreate + bench migrate (zero build load on VPS).
 on:
-  push:
-    branches: [ "unithos-pms", "main" ]
   workflow_dispatch:
     inputs:
       target_site:
         description: "Nombre del site de Frappe a migrar (o 'all' para todos)"
         required: false
+        type: string
         default: "all"
-      force_rebuild:
-        description: "Forzar reconstrucción de imagen Docker"
+      crm_branch:
+        description: "Rama de UnitHOS-OS/unithos-crm"
+        required: false
+        type: string
+        default: "unithos-v16"
+      payments_branch:
+        description: "Rama de frappe/payments"
+        required: false
+        type: string
+        default: "develop"
+      skip_deploy:
+        description: "Solo construir y publicar imagen en GHCR (sin desplegar en VPS)"
         required: false
         type: boolean
         default: false
+
+permissions:
+  contents: read
+  packages: write
 
 concurrency:
   group: deploy-pms-${{ github.ref }}
@@ -45,6 +62,7 @@ jobs:
           npm run languages:check
           npm run guest-count:check
           npm run weekdays:check
+          npm run branding:check
           npm run build
 
       - name: Verificar referencia de assets de producción
@@ -52,52 +70,193 @@ jobs:
           grep -q "/assets/kamra/frontend/assets/" kamra/public/frontend/index.html
           echo "✅ Assets de producción validados correctamente en index.html."
 
-      - name: Configurar Python 3.11
+      - name: Configurar Python 3.13
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.13"
 
-      - name: Verificar sintaxis Python e integridad de DocTypes
+      - name: Verificar sintaxis Python, unit tests e integridad de DocTypes
         run: |
-          python3 -c "import ast, glob, sys; [ast.parse(open(f).read()) for f in glob.glob('kamra/**/*.py', recursive=True)]"
-          python3 -m unittest kamra/tests/test_pricing_weekdays.py scripts/test_contract_check.py kamra.tests.test_ui_language_logic
-          echo "✅ Todos los módulos Python y contratos de Kamra/UnitHOS validan sin errores."
+          python3 -c "import ast, glob; [ast.parse(open(f, encoding='utf-8').read()) for f in glob.glob('kamra/**/*.py', recursive=True)]"
+          python3 -m unittest kamra/tests/test_update_guest_name.py kamra/tests/test_package_override.py kamra/tests/test_employee_booking_rules.py kamra/tests/test_pricing_weekdays.py scripts/test_contract_check.py kamra.tests.test_ui_language_logic
+          python3 kamra/scripts/marketplace_install_check.py
+          echo "✅ Todos los módulos Python, tests y checks de Kamra/UnitHOS validan sin errores."
 
   # ==============================================================================
-  # 🚀 ETAPA 2: DESPLIEGUE CONTINUO EN EL SERVIDOR (CD - FRAPPE ENGINE)
+  # 🐳 ETAPA 2: BUILD DE IMAGEN MULTI-APP EN GITHUB RUNNER -> GHCR
+  # ==============================================================================
+  build-image:
+    name: 🐳 Build & Push Image to GHCR
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      image_ref: ${{ steps.meta.outputs.image_ref }}
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - name: Resolver tags GHCR
+        id: meta
+        run: |
+          REPO_LC="$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${GITHUB_SHA::9}"
+          IMAGE_REPO="ghcr.io/${REPO_LC}"
+          IMAGE_REF="${IMAGE_REPO}:${SHORT_SHA}"
+          BRANCH_TAG="${IMAGE_REPO}:${GITHUB_REF_NAME}"
+          {
+            echo "image_ref=${IMAGE_REF}"
+            echo "image_tag=${SHORT_SHA}"
+            echo "tags<<EOF"
+            echo "${IMAGE_REF}"
+            echo "${BRANCH_TAG}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "Publishing tags:"
+          echo "  - ${IMAGE_REF}"
+          echo "  - ${BRANCH_TAG}"
+
+      - name: Checkout frappe_docker (pineado al ref del VPS)
+        uses: actions/checkout@v4
+        with:
+          repository: frappe/frappe_docker
+          ref: 3d0a0e53d8ab03903f6c3f125976a37d7a0f9875
+
+      - name: Generar apps.json
+        env:
+          PAYMENTS_BRANCH: ${{ inputs.payments_branch || 'develop' }}
+          CRM_BRANCH: ${{ inputs.crm_branch || 'unithos-v16' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          apps = [
+              {"url": "https://github.com/frappe/payments", "branch": os.environ["PAYMENTS_BRANCH"]},
+              {"url": "https://github.com/" + os.environ["GITHUB_REPOSITORY"], "branch": os.environ["GITHUB_REF_NAME"]},
+              {"url": "https://github.com/UnitHOS-OS/unithos-crm", "branch": os.environ["CRM_BRANCH"]},
+          ]
+          with open("apps.json", "w", encoding="utf-8") as fh:
+              json.dump(apps, fh, indent=2)
+              fh.write("\n")
+          print(json.dumps(apps, indent=2))
+          PY
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login en ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build y push de imagen linux/amd64
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: images/layered/Containerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            FRAPPE_PATH=https://github.com/frappe/frappe
+            FRAPPE_BRANCH=version-16
+            CACHE_BUST=${{ github.sha }}
+          secret-files: |
+            apps_json=./apps.json
+
+  # ==============================================================================
+  # 🚀 ETAPA 3: DESPLIEGUE LIVIANO EN VPS (PULL + BACKUP + RECREATE + MIGRATE)
   # ==============================================================================
   deploy:
-    name: 🚀 Deploy to VPS & Frappe Bench Migrate
+    name: 🚀 Pull Image & Migrate on VPS
+    needs: build-image
+    if: ${{ !inputs.skip_deploy }}
     runs-on: ubuntu-latest
-    needs: validate
-    environment:
-      name: DEV
+    environment: DEV
+    timeout-minutes: 25
     steps:
-      - name: Checkout de código
-        uses: actions/checkout@v4
-
-      - name: Desplegar y Migrar Frappe en VPS
+      - name: Desplegar imagen desde GHCR y migrar Frappe en VPS
         uses: appleboy/ssh-action@v1.0.3
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          IMAGE_REF: ${{ needs.build-image.outputs.image_ref }}
+          TARGET_SITE: ${{ inputs.target_site || 'all' }}
         with:
           host: ${{ secrets.VPS_HOST || secrets.DEPLOY_HOST || secrets.SSH_HOST || vars.VPS_HOST || vars.DEPLOY_HOST || vars.SSH_HOST }}
           username: ${{ secrets.VPS_USERNAME || secrets.DEPLOY_USER || secrets.SSH_USER || vars.VPS_USERNAME || vars.DEPLOY_USER || vars.SSH_USER || 'root' }}
           key: ${{ secrets.VPS_SSH_KEY || secrets.DEPLOY_SSH_KEY || secrets.SSH_KEY || vars.VPS_SSH_KEY || vars.DEPLOY_SSH_KEY || vars.SSH_KEY }}
           port: ${{ secrets.VPS_PORT || secrets.DEPLOY_PORT || vars.VPS_PORT || vars.DEPLOY_PORT || 22 }}
+          envs: GHCR_TOKEN,GHCR_USER,IMAGE_REF,TARGET_SITE
           timeout: 60s
-          command_timeout: 45m
+          command_timeout: 20m
           script_stop: true
           script: |
             set -euo pipefail
             echo "=========================================================="
-            echo "🏨 INICIANDO DESPLIEGUE: UnitHOS PMS (Frappe Framework)"
+            echo "🏨 INICIANDO DESPLIEGUE GHCR: UnitHOS PMS (Frappe)"
             echo "Host: $(hostname) | Usuario: $(whoami) | Fecha: $(date)"
+            echo "Imagen: ${IMAGE_REF} | Site: ${TARGET_SITE}"
             echo "=========================================================="
 
-            cd /opt/kamra
+            compose() {
+              sudo docker compose --project-name kamra \
+                --env-file /opt/kamra/kamra.env \
+                -f /opt/kamra/frappe_docker/compose.yaml \
+                -f /opt/kamra/frappe_docker/overrides/compose.mariadb.yaml \
+                -f /opt/kamra/frappe_docker/overrides/compose.redis.yaml \
+                -f /opt/kamra/frappe_docker/overrides/compose.noproxy.yaml "$@"
+            }
 
-            echo "🔄 1. Actualizando imagen Docker, backups y migraciones via install.sh update..."
-            sudo /opt/kamra/install.sh update
+            cleanup() {
+              sudo docker logout ghcr.io >/dev/null 2>&1 || true
+            }
+            trap cleanup EXIT
+
+            echo "🔐 1. Login temporal en ghcr.io..."
+            echo "$GHCR_TOKEN" | sudo docker login ghcr.io -u "$GHCR_USER" --password-stdin
+
+            echo "⬇️ 2. Descargando imagen ${IMAGE_REF} (sin afectar producción)..."
+            sudo docker pull "$IMAGE_REF"
+
+            echo "💾 3. Backup obligatorio con los contenedores actuales..."
+            compose exec -T backend bench --site all backup --with-files
+
+            echo "🏷️ 4. Guardando rollback (kamra:previous) y promoviendo kamra:local..."
+            sudo docker tag kamra:local kamra:previous 2>/dev/null || true
+            sudo docker tag "$IMAGE_REF" kamra:local
+
+            echo "🔄 5. Recreando contenedores con la nueva imagen..."
+            compose up -d --force-recreate
+
+            echo "⏳ 6. Esperando disponibilidad del backend..."
+            READY=0
+            for _ in $(seq 1 60); do
+              if compose exec -T backend bench --version >/dev/null 2>&1; then
+                READY=1
+                break
+              fi
+              sleep 5
+            done
+            if [ "$READY" -ne 1 ]; then
+              echo "❌ Backend no respondió a tiempo tras recreate."
+              exit 1
+            fi
+
+            echo "⚡ 7. Ejecutando migraciones y limpiando caché (${TARGET_SITE})..."
+            if [ "$TARGET_SITE" = "all" ]; then
+              compose exec -T backend bench --site all migrate
+              compose exec -T backend bench --site all clear-cache
+            else
+              compose exec -T backend bench --site "$TARGET_SITE" migrate
+              compose exec -T backend bench --site "$TARGET_SITE" clear-cache
+            fi
+
+            echo "🧹 8. Limpiando imágenes antiguas (>72h)..."
+            sudo docker image prune -f --filter "until=72h" || true
+
+            echo "📦 Contenedores kamra activos:"
+            sudo docker ps --format "{{.Names}}\t{{.Image}}\t{{.Status}}" | grep -i kamra || true
 
             echo "=========================================================="
-            echo "✅ DESPLIEGUE DE UNITHOS PMS Y FRAPPE FINALIZADO CON ÉXITO"
+            echo "✅ DESPLIEGUE DE UNITHOS PMS FINALIZADO CON ÉXITO"
             echo "=========================================================="
