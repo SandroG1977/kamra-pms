@@ -151,19 +151,76 @@ export function serverError(e: unknown): string {
   return translate("Something unexpected went wrong. Try again - if it keeps happening, let your admin know.")
 }
 
-export async function login(usr: string, pwd: string) {
-  await doFetch("/api/method/login", {
+/** The password was right but two-step sign-in is on: no session yet.
+ *  `firstTime` means the authenticator set-up link was just emailed. */
+export type CodeStep = { tmpId: string; firstTime: boolean; mailFailed: boolean }
+
+/** Signs in, or returns the code step when the site asks for one. */
+export async function login(usr: string, pwd: string): Promise<CodeStep | null> {
+  const res = await doFetch("/api/method/login", {
     method: "POST",
     body: JSON.stringify({ usr, pwd }),
+  })
+  if (res?.verification && res?.tmp_id) {
+    return {
+      tmpId: String(res.tmp_id),
+      firstTime: res.verification.method !== "OTP App" || !res.verification.setup,
+      mailFailed: res.verification.token_delivery === false,
+    }
+  }
+  announceSessionChange()
+  return null
+}
+
+/** Second step: the 6-digit code from the authenticator app. */
+export async function loginWithCode(tmpId: string, otp: string) {
+  await doFetch("/api/method/login", {
+    method: "POST",
+    body: JSON.stringify({ tmp_id: tmpId, otp }),
   })
   announceSessionChange()
 }
 
+/** A signed-out phone must stop ringing (kamra.push). Never blocks sign out. */
+async function stopPhoneAlerts() {
+  const reg = await navigator.serviceWorker?.getRegistration("/kamra")
+  const sub = await reg?.pushManager?.getSubscription()
+  if (!sub) return
+  await call("kamra.push.unsubscribe", { endpoint: sub.endpoint }).catch(() => undefined)
+  await sub.unsubscribe()
+}
+
 export async function logout() {
+  await stopPhoneAlerts().catch(() => undefined)
   await doFetch("/api/method/logout", { method: "POST" })
   const store = offlineStore()
   if (store) offline.clearAll(store)
   announceSessionChange()
+}
+
+export type SignInOptions = {
+  password_login: boolean
+  providers: { name: string; label: string; icon: string }[]
+  /** LDAP or email link: only Frappe's /login page has these. */
+  other_ways: boolean
+}
+
+let signIn: Promise<SignInOptions> | null = null
+
+/** What the sign-in screen offers, asked once per page load. If the question
+ *  fails, the password form is shown and it is asked again next time. */
+export function signInOptions(): Promise<SignInOptions> {
+  signIn ??= call<SignInOptions>("kamra.sso.options").catch(() => {
+    signIn = null
+    return { password_login: true, providers: [], other_ways: false }
+  })
+  return signIn
+}
+
+/** A full-page link: the provider takes the browser away and sends it back. */
+export function ssoStartUrl(provider: string, returnTo: string): string {
+  const q = new URLSearchParams({ provider, redirect_to: returnTo })
+  return `/api/method/kamra.sso.start?${q}`
 }
 
 /** Ask Frappe to email a reset link. Same reply whether the account exists. */
@@ -778,6 +835,14 @@ export const promoteWaitlist = (reservation: string) =>
   call<{ ok: boolean; reservation: string; room: string }>(
     "kamra.api.promote_waitlist",
     { reservation },
+  )
+
+export const changeWaitlistRoomType = (
+  reservation: string, room_type: string, keep_rate: boolean,
+) =>
+  call<{ ok: boolean; room_type: string; amount_after_tax?: number }>(
+    "kamra.api.change_waitlist_room_type",
+    { reservation, room_type, keep_rate: keep_rate ? 1 : 0 },
   )
 
 // --- Banquets: the function business, enquiry → event order → bill ---
@@ -1934,7 +1999,8 @@ export const banquet = {
 export interface ChatMsg {
   role: "user" | "assistant"
   content: string
-  actions?: { tool: string; ok: boolean }[]
+  /** pending: proposed, runs only when the user presses Confirm */
+  actions?: { tool: string; ok: boolean; pending?: boolean }[]
   /** Stays and quotes the turn touched (kamra.assistant._turn_cards). */
   cards?: import("../components/AgentCards").AgentCard[]
   /** Tap answers under a guided question (components/AgentGuide). */
@@ -1990,6 +2056,7 @@ export interface ReservationDetail {
   hold_seconds_left: number | null
   source: string | null
   channel: string | null
+  ota_ref?: string | null
   booking_type: string | null
   property: string
   check_in_date: string

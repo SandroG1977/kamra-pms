@@ -24,13 +24,14 @@ import {
   declineBookingRequest,
   idDocumentImage,
   promoteWaitlist,
+  changeWaitlistRoomType,
   reservationDetail,
   setLateArrival,
   verifyPrecheckin,
   type ReservationDetail as Detail,
 } from "../lib/api"
 import { IdDocumentField } from "../components/IdDocumentField"
-import { serverError, updateResource, type Row } from "../lib/resource"
+import { listResource, serverError, updateResource, type Row } from "../lib/resource"
 import { Badge } from "../components/ui/badge"
 import { Button } from "../components/ui/button"
 import CancelPanel from "../components/CancelPanel"
@@ -47,9 +48,11 @@ import StayInstructions from "../components/StayInstructions"
 import StayRates from "../components/StayRates"
 import ChangeGuestDialog from "../components/ChangeGuestDialog"
 import EditableGuestName from "../components/EditableGuestName"
+import ChangeSourceDialog from "../components/ChangeSourceDialog"
 import HoldCountdown from "../components/HoldCountdown"
 import { useAuth } from "../lib/auth"
-import { cur, fmtAmount } from "../lib/money"
+import { stayRatesVersion } from "../lib/nightPrices"
+import { cur, fmtAmount, moneyEps } from "../lib/money"
 import { t as translate, tn, useUILanguage } from "../lib/i18n"
 
 const inr = (n: number) =>
@@ -208,6 +211,7 @@ export default function ReservationDetail({
   const [reverseKeys, setReverseKeys] = useState<string | null>(null)
   const [changingRoom, setChangingRoom] = useState(false)
   const [changingGuest, setChangingGuest] = useState(false)
+  const [changingSource, setChangingSource] = useState(false)
   const { allowed } = useAuth()
   const [declineReason, setDeclineReason] = useState("")
 
@@ -227,7 +231,7 @@ export default function ReservationDetail({
   // (the socket may be down, e.g. behind the dev proxy) and re-check when
   // the tab regains focus - the guest often pays while staff wait.
   const linkPending =
-    !!d?.deposit?.link_url && (d?.deposit?.due ?? 0) > 0.009
+    !!d?.deposit?.link_url && (d?.deposit?.due ?? 0) > moneyEps()
   useEffect(() => {
     if (!linkPending) return
     const timer = setInterval(() => {
@@ -340,6 +344,15 @@ export default function ReservationDetail({
         )}
         {d.source && <Badge>{translate(d.source)}</Badge>}
         {d.channel && <Badge>{translate(d.channel)}</Badge>}
+        {/* before check-in only, like Change guest */}
+        {!["Checked In", "Checked Out", "Cancelled", "No Show"].includes(d.status) &&
+          allowed("Reservation", "handle_stays", ["Front Desk", "Hotel Admin"]) && (
+            <button
+              type="button"
+              className="text-xs font-medium text-brand-700 hover:underline"
+              onClick={() => setChangingSource(true)}
+            >{translate("Change source")}</button>
+          )}
         {d.guest?.vip === 1 && (
           <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800">
             <Star className="size-3" /> VIP
@@ -526,7 +539,7 @@ export default function ReservationDetail({
               <Field label={translate("Pre-check-in")} value={d.precheckin_status} />
             )}
           </dl>
-          <StayRates reservation={name} onSaved={() => { refresh(); reload() }} />
+          <StayRates reservation={name} version={stayRatesVersion(d)} onSaved={() => { refresh(); reload() }} />
           {d.booked_check_out_date && (
             <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
               {translate("Left early: booked to {date}.", { date: d.booked_check_out_date })}
@@ -796,6 +809,15 @@ export default function ReservationDetail({
       {/* primary actions */}
       <div className="flex flex-wrap items-center gap-2 border-t border-zinc-200 pt-4">
         {d.status === "Waitlist" && (
+          <WaitlistRoomType
+            reservation={name}
+            property={d.property}
+            current={d.room_type ?? ""}
+            busy={busy}
+            act={act}
+          />
+        )}
+        {d.status === "Waitlist" && (
           <Button
             disabled={busy}
             onClick={() =>
@@ -921,6 +943,21 @@ export default function ReservationDetail({
           }}
         />
       )}
+      {changingSource && (
+        <ChangeSourceDialog
+          reservation={d.name}
+          property={d.property}
+          source={d.source}
+          channel={d.channel}
+          otaRef={d.ota_ref}
+          onClose={() => setChangingSource(false)}
+          onDone={() => {
+            setChangingSource(false)
+            refresh()
+            reload()
+          }}
+        />
+      )}
       {changingGuest && (
         <ChangeGuestDialog
           reservation={d.name}
@@ -946,6 +983,55 @@ export default function ReservationDetail({
           }}
         />
       )}
+    </div>
+  )
+}
+
+/** A waitlisted stay offered another room type (an upgrade, or a type with
+ * rooms free), before it is promoted. Keeps the booked rate unless the
+ * desk unticks it (an OTA's contracted price must not move). #974 */
+function WaitlistRoomType({ reservation, property, current, busy, act }: {
+  reservation: string
+  property: string
+  current: string
+  busy: boolean
+  act: (fn: () => Promise<unknown>) => Promise<void> | void
+}) {
+  const [types, setTypes] = useState<Row[]>([])
+  const [pick, setPick] = useState(current)
+  const [keep, setKeep] = useState(true)
+  useEffect(() => {
+    listResource("Room Type", {
+      fields: ["name", "room_type_name"],
+      filters: [["property", "=", property], ["disabled", "=", 0]],
+      orderBy: "room_type_name asc",
+    }).then(setTypes).catch(() => setTypes([]))
+  }, [property])
+  useEffect(() => setPick(current), [current])
+  if (types.length < 2) return null
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <select
+        aria-label={translate("Room type")}
+        value={pick}
+        onChange={(e) => setPick(e.target.value)}
+        className="rounded-lg border border-zinc-300 bg-white px-2 py-1.5 text-sm"
+      >
+        {types.map((rt) => (
+          <option key={rt.name} value={rt.name}>
+            {String(rt.room_type_name ?? rt.name)}
+          </option>
+        ))}
+      </select>
+      <label className="flex items-center gap-1.5 text-xs text-zinc-700">
+        <input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} />
+        {translate("Keep the booked rate")}
+      </label>
+      <Button
+        variant="outline"
+        disabled={busy || pick === current}
+        onClick={() => act(() => changeWaitlistRoomType(reservation, pick, keep))}
+      >{translate("Change room type")}</Button>
     </div>
   )
 }

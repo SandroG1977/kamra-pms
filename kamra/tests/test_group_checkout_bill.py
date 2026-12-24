@@ -26,7 +26,7 @@ from frappe.utils import add_days, nowdate
 from kamra import api
 from kamra.checkout import checkout_context, group_bill_position, settlement_position
 from kamra.folio import post_remaining_nights
-from kamra.ledger import round_cents
+from kamra.ledger import calc_digits, round_to
 from kamra.night_audit import check_departed_balances
 from kamra.tests.audit_fixtures import (
 	PROP_A,
@@ -279,7 +279,8 @@ class GroupCheckoutBillTestCase(AuditTestCase):
 		self.assertIsNone(group_bill_position(only.name), (currency, below))
 		frappe.db.set_value("Folio", bill, "balance", above)
 		found = group_bill_position(only.name)
-		self.assertEqual(found["owed"], round_cents(above), (currency, above))
+		# kept to the currency's own decimals, a dinar's fils too, and never fewer than cents
+		self.assertEqual(found["owed"], round_to(above, calc_digits(PROP_A)), (currency, above))
 		return found
 
 	def test_rupiah_have_no_fraction_to_collect(self):
@@ -289,7 +290,7 @@ class GroupCheckoutBillTestCase(AuditTestCase):
 		self.threshold("USD", below=0.004, above=10.5)
 
 	def test_dinars_with_three_decimals(self):
-		self.threshold("KWD", below=0.004, above=0.016)
+		self.threshold("KWD", below=0.0004, above=0.001)
 
 	def collected_in(self, currency):
 		"""The amount the refusal asks for, as written in its text."""

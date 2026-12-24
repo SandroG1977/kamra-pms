@@ -1102,7 +1102,7 @@ def record_receipt(function: str, amount: float, mode: str = "Bank Transfer",
 	copy_to_bill(doc)
 	from kamra.savings import log_action
 	log_action("banquet_receipt", "Venue Booking", doc.name, doc.property,
-	           rationale=f"{kind} {money_text(doc.property, round(float(amount)))} ({mode}) for "
+	           rationale=f"{kind} {money_text(doc.property, float(amount))} ({mode}) for "
 	                     f"{doc.customer_name} - balance "
 	                     f"{money_text(doc.property, round(doc.balance_due or 0))}")
 	return {"ok": True, "received": doc.advance_received,
@@ -2065,10 +2065,13 @@ def follow_to_bill(doc, ignore_permissions: bool = False) -> list[dict]:
 				float(doc.advance_received or 0),
 				float(doc.grand_total or 0) - service * (1 + rate / 100)
 				- sum(float(r.total or 0) for r in held)))
-	carried = sum(float(p.amount or 0) for p in folio.payments
-	              if (p.idempotency_key or "").startswith(prefix))
+	# on whichever bill it sits now: money carried over can be moved on
+	copied = frappe.get_all(
+		"Folio Payment", fields=["idempotency_key", "amount"],
+		filters={"parenttype": "Folio", "idempotency_key": ("like", f"{prefix}%")})
+	carried = sum(float(p.amount or 0) for p in copied)
 
-	have = {p.idempotency_key for p in folio.payments}
+	have = {p.idempotency_key for p in copied}
 	added = []
 	for part, date, mode, amount, kind, reference, received_by in money:
 		key = _bill_key(doc, part)
@@ -2165,6 +2168,7 @@ def close_out(function: str, damage_amount: float = 0,
 	a real ledger line, and the function closes in one motion instead of
 	three people remembering to do three things.
 	"""
+	from kamra.ledger import calc_digits
 	doc = _fn(function)
 	if doc.status not in ("Confirmed", "Completed"):
 		frappe.throw(_("Only a confirmed function can be closed out - this "
@@ -2193,7 +2197,7 @@ def close_out(function: str, damage_amount: float = 0,
 
 	refund = 0.0
 	if int(refund_deposit or 0) and held:
-		refund = round(held - damage, 2)
+		refund = round(held - damage, calc_digits(doc.property))
 		if refund > 0:
 			doc.append("receipts", {
 				"receipt_date": nowdate(), "kind": "Refund",

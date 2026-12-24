@@ -359,7 +359,8 @@ A stay can have more than one folio: the **Guest** folio, a **Company**
 folio, **Extra** folios and, for groups, a **Group** folio. They show as
 tabs above the bill, each with its balance.
 
-1. Tick the lines to move, or press **Move** on a line.
+1. Tick the lines to move, or press **Move** on a line. Payments have tick
+   boxes too: tick them on their own or together with lines.
 2. To move only part of a single line, type a percent (`30%`) or an
    amount before tax (`1500`) in the box next to **move only**.
 3. Under **Send … to**, pick the folio, or **+ New Company folio** /
@@ -370,6 +371,24 @@ tabs above the bill, each with its balance.
 **Split folio** in the action bar adds an empty folio to the stay (a
 Company folio first, then Extra folios). An empty Company or Extra folio
 can be deleted with the **×** on its tab.
+
+On the **Group** folio you can also send lines and payments to another
+room: pick its folio under **Another room's bill…** and press **Send**.
+
+When you move a payment:
+
+- Only the folio changes. The payment keeps its date, method and reference,
+  and the till and the day's collections stay the same. The folio it left
+  shows the amount as owed again, unless its charges moved too.
+- A refund moves with its payment. A card surcharge moves with its card
+  payment.
+- A security deposit stays a security deposit, still held for its stay. All
+  of that stay's deposit money moves together, with any damage it already
+  paid. See [A deposit on another folio](#a-deposit-on-another-folio).
+- If the folio was billed to a company account, the company's open bill
+  moves too. The amount the company owes stays the same.
+- A voided payment and its void stay where they were posted.
+- Where the hotel uses cashier PINs, you are asked for yours.
 
 ## Give each guest in a room their own bill
 
@@ -643,6 +662,22 @@ deposit** (0 means none is asked for).
 A deposit taken from the folio's **Record a payment** form (kind
 **Security Deposit**) shows up in the same panel.
 
+### A deposit on another folio
+
+A deposit moved off a room's folio, to the Group folio for example, stays
+that room's deposit. The line there is marked **Security Deposit** with the
+room and guest, and the room's deposit panel says which folio holds it.
+
+- **Withhold for damage** posts the damage charge to the folio holding the
+  deposit.
+- **Refund deposit** gives it back in full, even while that folio still has
+  money owing: the deposit never paid it.
+- The room can't check out until the deposit is refunded or withheld. The
+  check-out sheet lists it under the refunds.
+- A folio holding another room's deposit can't be closed, and that folio's
+  own **Refund money** can't give the deposit back.
+- Moved onto another room's folio, it becomes that room's deposit.
+
 **Booking deposits** (an advance before arrival) are taken from the
 **Deposit** panel on the booking: see [Reservations](/reservations). The
 percentage owed can differ by dates (a season's **Advance % at booking**).
@@ -658,9 +693,9 @@ A bill is always a whole number of the currency's smallest unit: 1 for yen and r
 - It posts to its own transaction code, **9200 Rounding**, so you can map it to its own GL account in Transaction codes.
 - Quotes and booking totals are rounded the same way, so a booking says what its bill will. A POS bill carries the rounding in its tax line, and refunds add up to the rounded amount paid.
 - A closed invoice keeps the total it was issued with.
-- Close, check-out and the group bill treat a bill as settled when what is left is under a cent (half the unit for yen and rupiah).
+- Close, check-out and the group bill treat a bill as settled when what is left is under a cent (half the unit for yen and rupiah, under a fil for dinar).
 
-To keep every decimal, go to Settings, Finance, Bill rounding and turn off **Round the bill total**. It is on by default. A rounding unit per payment method (cash to 0.05, for example) is not part of this yet.
+To keep every decimal, go to Settings, Finance, Bill rounding and turn off **Round the bill total**. It is on by default. A three-decimal currency (KWD, BHD, OMR, JOD) is rounded to its third decimal even with it off, because a smaller amount cannot be paid. A rounding unit per payment method (cash to 0.05, for example) is not part of this yet.
 
 ## Open a house account
 
@@ -849,6 +884,7 @@ including your own currency:
 | Malaysia | USD, SGD, EUR, GBP, AUD, CNY, JPY, IDR |
 | Indonesia | USD, SGD, AUD, EUR, JPY, CNY, MYR, SAR |
 | Thailand | USD, EUR, GBP, CNY, JPY, AUD, SGD, INR |
+| Laos | USD, THB, CNY, EUR, VND, KRW, JPY |
 | Philippines | USD, EUR, JPY, KRW, CNY, AUD, SGD, HKD |
 | Germany | USD, GBP, CHF, PLN, CZK, DKK, SEK, NOK |
 

@@ -60,6 +60,14 @@ def _install_stubs():
 	frappe.get_roles = lambda *a, **k: ["System Manager", "Revenue Manager", "Front Desk"]
 	frappe.as_json = lambda obj, **k: json.dumps(obj, default=str)
 	frappe.parse_json = lambda s: json.loads(s) if isinstance(s, str) else s
+	frappe.generate_hash = lambda length=32: "testtoken"[:length]
+	_cache_store = {}
+	frappe.cache = _AttrDict(
+		set_value=lambda k, v, expires_in_sec=None: _cache_store.__setitem__(k, v),
+		get_value=lambda k, expires=False: _cache_store.get(k),
+		delete=lambda k: bool(_cache_store.pop(k, None) is not None),
+		make_key=lambda k: k,
+	)
 	frappe.get_cached_value = lambda *a, **k: "BRL"
 	frappe.get_request_header = lambda h: (frappe.local.request or {}).get(h)
 	frappe.logger = lambda *a, **k: _AttrDict(
@@ -242,20 +250,24 @@ class EmployeeBookingRulesTests(unittest.TestCase):
 			)
 			self.assertNotIn("rate_plan", captured["create"])
 
-			# Non-IRC-A call still preserves explicit rate_plan
+			# Non-IRC-A confirmed call still preserves explicit rate_plan
 			self.frappe.local.request = {}
-			self.assistant._run_tool(
-				"create_booking",
-				{
-					"room_type": "std",
-					"check_in_date": "2026-12-26",
-					"check_out_date": "2026-12-27",
-					"guest_name": "Direct Guest",
-					"adults": 2,
-					"rate_plan": "CorpPlan",
-				},
-				"Test Hotel",
-			)
+			self.frappe.flags.kamra_chat_confirmed = True
+			try:
+				self.assistant._run_tool(
+					"create_booking",
+					{
+						"room_type": "std",
+						"check_in_date": "2026-12-26",
+						"check_out_date": "2026-12-27",
+						"guest_name": "Direct Guest",
+						"adults": 2,
+						"rate_plan": "CorpPlan",
+					},
+					"Test Hotel",
+				)
+			finally:
+				self.frappe.flags.kamra_chat_confirmed = False
 			self.assertEqual(captured["create"].get("rate_plan"), "CorpPlan")
 		finally:
 			self.assistant._resolve = orig_resolve
@@ -349,21 +361,21 @@ class EmployeeBookingRulesTests(unittest.TestCase):
 		finally:
 			self.assistant._resolve = orig_resolve
 
-	def test_stay_season_rules_ignore_holiday_package_flag(self):
-		# With ignore_holiday_package=False, package imposes minimum_nights=3
+	def test_stay_season_rules_skip_package_minimum_flag(self):
+		# With skip_package_minimum=False, package imposes minimum_nights=3
 		rules_default = self.pricing.stay_season_rules("Test Hotel", "2027-01-02", "2027-01-03", "Test Hotel-std")
 		self.assertEqual(rules_default["minimum_nights"], 3)
 		self.assertEqual(rules_default["package"], "Holiday Special")
 
-		# With ignore_holiday_package=True, package minimum_nights is bypassed
+		# With skip_package_minimum=True, only package minimum_nights is bypassed; package terms stay
 		rules_override = self.pricing.stay_season_rules(
 			"Test Hotel", "2027-01-02", "2027-01-03", "Test Hotel-std",
-			ignore_holiday_package=True,
+			skip_package_minimum=True,
 		)
 		self.assertEqual(rules_override["minimum_nights"], 0)
-		self.assertIsNone(rules_override["package"])
+		self.assertEqual(rules_override["package"], "Holiday Special")
 
-		# Season minimum_nights is still respected when ignore_holiday_package=True
+		# Season minimum_nights is still respected when skip_package_minimum=True
 		self.frappe._fake_seasons = [
 			_AttrDict(
 				season_name="High Season",
@@ -380,7 +392,7 @@ class EmployeeBookingRulesTests(unittest.TestCase):
 		]
 		rules_with_season = self.pricing.stay_season_rules(
 			"Test Hotel", "2027-01-02", "2027-01-03", "Test Hotel-std",
-			ignore_holiday_package=True,
+			skip_package_minimum=True,
 		)
 		self.assertEqual(rules_with_season["minimum_nights"], 2)
 		self.assertEqual(rules_with_season["season"], "High Season")
@@ -509,23 +521,50 @@ class EmployeeBookingRulesTests(unittest.TestCase):
 			)
 			self.assertTrue(captured[-1].get("over_capacity_reason"))
 
-			# Non-IRC-A call does NOT auto-populate over_capacity_reason
+			# Non-IRC-A confirmed call does NOT auto-populate over_capacity_reason
 			self.frappe.local.request = {}
-			self.assistant._run_tool(
+			self.frappe.flags.kamra_chat_confirmed = True
+			try:
+				self.assistant._run_tool(
+					"create_booking",
+					{
+						"room_type": "std",
+						"check_in_date": "2026-12-26",
+						"check_out_date": "2026-12-27",
+						"guest_name": "Familia Grande Direct",
+						"adults": 5,
+					},
+					"Test Hotel",
+				)
+			finally:
+				self.frappe.flags.kamra_chat_confirmed = False
+			self.assertNotIn("over_capacity_reason", captured[-1])
+		finally:
+			self.assistant._resolve = orig_resolve
+			self.frappe.db.get_value = orig_get_value
+
+	def test_non_irca_unconfirmed_create_booking_waits_for_confirmation(self):
+		self.frappe.local.request = {}
+		self.frappe.flags.kamra_chat_confirmed = False
+		called = []
+		orig_resolve = self.assistant._resolve
+		try:
+			self.assistant._resolve = lambda fn_name: lambda **kw: called.append(kw) or {"reservation": "RES-NO"}
+			res = self.assistant._run_tool(
 				"create_booking",
 				{
 					"room_type": "std",
 					"check_in_date": "2026-12-26",
 					"check_out_date": "2026-12-27",
-					"guest_name": "Familia Grande Direct",
-					"adults": 5,
+					"guest_name": "Direct Chat Guest",
+					"adults": 2,
 				},
 				"Test Hotel",
 			)
-			self.assertNotIn("over_capacity_reason", captured[-1])
+			self.assertEqual(res.get("status"), "awaiting_confirmation")
+			self.assertEqual(called, [])
 		finally:
 			self.assistant._resolve = orig_resolve
-			self.frappe.db.get_value = orig_get_value
 
 
 if __name__ == "__main__":

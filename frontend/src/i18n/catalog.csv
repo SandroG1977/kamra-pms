@@ -188,6 +188,24 @@
 ". The margin above is optimistic until they carry a cost: choose the menu's dishes, or put a cost rate on the service in the catalogue.",". The margin above is optimistic until they carry a cost: choose the menu's dishes, or put a cost rate on the service in the catalogue.",. الهامش أعلاه متفائل حتى تُحمَّل عليها تكلفة: اختر أطباق القائمة، أو حدد سعر تكلفة للخدمة في الكتالوج.,. El margen mostrado es provisional hasta registrar esos costos: seleccione los platos del menú o agregue el costo del servicio en el catálogo.,". A margem acima é otimista até que tenham um custo: escolher os pratos do cardápio, ou colocar no catálogo uma taxa de custo do serviço.",。在计入成本前，上方毛利偏乐观：请选择菜单菜品，或在目录中为服务设置成本率。,screens/banquet/Economics.tsx,,translated
 . The secret is shown once - copy it now.,. The secret is shown once - copy it now.,. يظهر السر مرة واحدة فقط: انسخه الآن.,. El secreto se muestra una sola vez: cópielo ahora.,. O segredo é mostrado uma vez - copie-o agora.,。密文仅显示一次 - 请立即复制。,screens/Developers.tsx,,translated
 . There is no separate “create till” form - opening a session starts the shift.,. There is no separate “create till” form - opening a session starts the shift.,". لا يوجد نموذج منفصل لـ ""إنشاء صندوق"": فتح جلسة يبدأ الوردية.",. Al abrir una sesión se inicia el turno; no es necesario crear la caja por separado.,. Não existe um formulário separado de “criar caixa” - abrir uma sessão inicia o turno.,。无需单独「创建钱箱」- 开启班次即开始。,screens/CashierSessions.tsx,,translated
+Last room of the group in house: the group bill is settled with this check-out.,Last room of the group in house: the group bill is settled with this check-out.,,,,,components/CheckOutDialog.tsx,,needs_translation
+Group bill still to pay,Group bill still to pay,,,,,components/CheckOutDialog.tsx,,needs_translation
+"Collect the group bill, or write the reason to let the group leave.","Collect the group bill, or write the reason to let the group leave.",,,,,components/CheckOutDialog.tsx,,needs_translation
+"Collect it below, or ask a Hotel Admin to let the group leave without paying.","Collect it below, or ask a Hotel Admin to let the group leave without paying.",,,,,components/CheckOutDialog.tsx,,needs_translation
+"{guest} is the last room of {group} in house, so the group bill is settled with this check-out. {amount} is still to pay.","{guest} is the last room of {group} in house, so the group bill is settled with this check-out. {amount} is still to pay.",,,,,components/CheckOutDialog.tsx,guest group amount,needs_translation
+{amount} stays open on the group bill: you are letting {group} leave without paying it. This is logged with your name.,{amount} stays open on the group bill: you are letting {group} leave without paying it. This is logged with your name.,,,,,components/CheckOutDialog.tsx,amount group,needs_translation
+Menu prices include tax,Menu prices include tax,أسعار القائمة شاملة الضريبة,Los precios del menú incluyen impuestos,Os preços do menu incluem impostos,菜单价格含税,screens/configs.ts,,translated
+Menu prices include the levy,Menu prices include the levy,أسعار القائمة شاملة الرسم,Los precios del menú incluyen la tasa,Os preços do menu incluem a taxa,菜单价格含附加费,screens/configs.ts,,translated
+On: your menu prices already contain the levy and Kamra backs it out. Bills already started keep their prices.,On: your menu prices already contain the levy and Kamra backs it out. Bills already started keep their prices.,عند التفعيل: أسعار قائمتك تتضمن الرسم بالفعل ويستخلصه Kamra منها. الفواتير التي بدأت تحتفظ بأسعارها.,Activado: los precios de su menú ya incluyen la tasa y Kamra la desglosa. Las cuentas ya abiertas conservan sus precios.,Ligado: os preços do seu menu já contêm a taxa e o Kamra separa-a. As contas já iniciadas mantêm os seus preços.,开启：菜单价格已包含附加费，Kamra 会将其拆分出来。已开始的账单保留原价格。,screens/configs.ts,,translated
+On: your menu prices already contain the tax and Kamra backs it out. Bills already started keep their prices.,On: your menu prices already contain the tax and Kamra backs it out. Bills already started keep their prices.,عند التفعيل: أسعار قائمتك تتضمن الضريبة بالفعل ويستخلصها Kamra منها. الفواتير التي بدأت تحتفظ بأسعارها.,Activado: los precios de su menú ya incluyen el impuesto y Kamra lo desglosa. Las cuentas ya abiertas conservan sus precios.,Ligado: os preços do seu menu já contêm o imposto e o Kamra separa-o. As contas já iniciadas mantêm os seus preços.,开启：菜单价格已包含税，Kamra 会将其拆分出来。已开始的账单保留原价格。,screens/configs.ts,,translated
+Linked: {n} more,Linked: {n} more,مرتبطة: {n} أخرى,Vinculados: {n} más,Vinculados: mais {n},关联：另有 {n} 张,screens/Tickets.tsx,n,translated
+Or let the group leave without paying: the reason (logged with your name),Or let the group leave without paying: the reason (logged with your name),,,,,components/CheckOutDialog.tsx,,needs_translation
+Other ways to sign in,Other ways to sign in,طرق أخرى لتسجيل الدخول,Otras formas de iniciar sesión,Outras formas de entrar,其他登录方式,screens/Login.tsx,,translated
+Password sign-in is turned off and no other way to sign in is set up. Ask your administrator.,Password sign-in is turned off and no other way to sign in is set up. Ask your administrator.,تسجيل الدخول بكلمة المرور متوقف ولم تُعدّ طريقة أخرى للدخول. راجع مسؤول النظام.,El inicio de sesión con contraseña está desactivado y no hay otra forma de entrar configurada. Pregunte a su administrador.,A entrada com senha está desativada e não há outra forma de entrar configurada. Fale com o seu administrador.,密码登录已关闭，且尚未设置其他登录方式。请联系管理员。,screens/Login.tsx,,translated
+Password sign-in is turned off on this site.,Password sign-in is turned off on this site.,تسجيل الدخول بكلمة المرور متوقف على هذا الموقع.,El inicio de sesión con contraseña está desactivado en este sitio.,A entrada com senha está desativada neste site.,本站点已关闭密码登录。,screens/UpdatePassword.tsx,,translated
+Remove room {n},Remove room {n},إزالة الغرفة {n},Quitar la habitación {n},Remover o quarto {n},移除房间 {n},screens/Tickets.tsx,n,translated
+"Same problem in many rooms, like the Wi-Fi on a floor? Add them all: each room gets its own ticket, linked together.","Same problem in many rooms, like the Wi-Fi on a floor? Add them all: each room gets its own ticket, linked together.",نفس المشكلة في عدة غرف، مثل الواي فاي في طابق كامل؟ أضفها كلها: تحصل كل غرفة على تذكرتها، مرتبطة ببعضها.,"¿El mismo problema en varias habitaciones, como el Wi-Fi de una planta? Añádelas todas: cada habitación tiene su propio ticket, vinculados entre sí.","O mesmo problema em vários quartos, como o Wi-Fi de um andar? Adicione todos: cada quarto recebe o seu ticket, vinculados entre si.",多个房间同一问题，比如整层的 Wi-Fi？全部添加：每个房间各有一张工单，彼此关联。,screens/Tickets.tsx,,translated
+Same problem in other rooms,Same problem in other rooms,نفس المشكلة في غرف أخرى,El mismo problema en otras habitaciones,O mesmo problema em outros quartos,其他房间的同一问题,screens/Tickets.tsx,,translated
 …and {n} more,…and {n} more,…و{n} أخرى,…y {n} más,…e mais {n},…另有 {n} 项,screens/RoomsSetup.tsx,n,translated
 …or paste the rows here,…or paste the rows here,…أو الصق الصفوف هنا,…o pegue aquí las filas,…ou cole as linhas aqui,…或在此粘贴行,screens/MenuImport.tsx,,translated
 · in ,· in ,· خلال ,· dentro de ,· em ,· 在 ,screens/BanquetFunction.tsx,,translated
@@ -215,7 +233,6 @@
 {amount} paid beyond the no-show fee is still on the folio.,{amount} paid beyond the no-show fee is still on the folio.,لا يزال {amount} مدفوعًا زيادةً على رسوم عدم الحضور في الفاتورة.,{amount} pagado por encima del cargo por no presentación sigue en el folio.,{amount} pago além da taxa de não comparecimento continua no extrato.,超出未到店费的 {amount} 仍在客账上。,components/NoShowDialog.tsx,amount,translated
 {amount} payable at the hotel,{amount} payable at the hotel,{amount} يُدفع في الفندق,{amount} a pagar en el hotel,{amount} a pagar no hotel,到店支付 {amount},,amount,translated
 {amount} per night,{amount} per night,{amount} لكل ليلة,{amount} por noche,{amount} por noite,每晚 {amount},screens/PublicBooking.tsx,amount,translated
-{amount} stays open on the group bill: you are letting {group} leave without paying it. This is logged with your name.,{amount} stays open on the group bill: you are letting {group} leave without paying it. This is logged with your name.,,,,,components/CheckOutDialog.tsx,amount group,needs_translation
 {amount} still to collect,{amount} still to collect,{amount} لا يزال للتحصيل,{amount} aún por cobrar,{amount} ainda para coletar,仍需收取 {amount},screens/Banquet.tsx,amount,translated
 {amt} left on the bill.,{amt} left on the bill.,يتبقى {amt} على الفاتورة.,Quedan {amt} por pagar en la cuenta.,{amt} restante na fatura.,账单剩余 {amt}。,components/BookingDialog.tsx,amt,translated
 {amt} of {total} collected,{amt} of {total} collected,تم تحصيل {amt} من {total},{amt} de {total} cobrados,{amt} de {total} coletados,已收 {amt}，共 {total},components/BookingDialog.tsx,amt total,translated
@@ -244,7 +261,6 @@
 {guest} · check out or open registration,{guest} · check out or open registration,{guest} · تسجيل المغادرة أو فتح بطاقة التسجيل,{guest} · registrar la salida o abrir la ficha de registro,{guest} · check-out ou abrir ficha de registro,{guest} · 退房或打开登记,screens/Today.tsx,guest,translated
 {guest} · open registration,{guest} · open registration,{guest} · فتح التسجيل,{guest} · abrir ficha de registro,{guest} · abrir ficha de registro,{guest} · 待登记,,guest,translated
 {guest} arrives today · check in,{guest} arrives today · check in,يصل {guest} اليوم · تسجيل الوصول,{guest} llega hoy · registrar la entrada,{guest} chega hoje · check-in,{guest} 今日到店 · 办理入住,screens/Today.tsx,guest,translated
-"{guest} is the last room of {group} in house, so the group bill is settled with this check-out. {amount} is still to pay.","{guest} is the last room of {group} in house, so the group bill is settled with this check-out. {amount} is still to pay.",,,,,components/CheckOutDialog.tsx,guest group amount,needs_translation
 {guest} moved in from room {room},{guest} moved in from room {room},انتقل {guest} إلى هذه الغرفة من الغرفة {room},{guest} fue trasladado desde la habitación {room},{guest} mudou-se do quarto {room},{guest} 从 {room} 转入,components/RoomDrawer.tsx,guest room,translated
 {guest} moved out to room {room},{guest} moved out to room {room},انتقل {guest} من هذه الغرفة إلى الغرفة {room},{guest} fue trasladado a la habitación {room},{guest} mudou-se para o quarto {room},{guest} 转出至 {room},components/RoomDrawer.tsx,guest room,translated
 {header} (ignored),{header} (ignored),{header} (مُتجاهل),{header} (ignorado),{header} (ignorado),{header}（已忽略）,screens/GoLiveImport.tsx,header,translated
@@ -2109,13 +2125,11 @@ Collect & count,Collect & count,تحصيل وعدّ,Recoger y contar prendas,Col
 Collect a payment on Front Desk (Today / reservation) or close a restaurant bill - they appear here while the till is open.,Collect a payment on Front Desk (Today / reservation) or close a restaurant bill - they appear here while the till is open.,حصّل دفعة من الاستقبال (اليوم / الحجز) أو أغلق فاتورة مطعم، وستظهر هنا ما دام الصندوق مفتوحاً.,Registre un cobro en Recepción (Hoy o una reserva) o cierre una cuenta de restaurante. Los movimientos aparecerán aquí mientras la caja esté abierta.,Receba pagamentos na Recepção ou encerre faturas do restaurante - os lançamentos aparecem aqui enquanto o caixa estiver aberto.,在前台（今日 / 预订）收款或结清餐厅账单 - 钱箱开启期间会显示在此。,screens/CashierTill.tsx,,translated
 Collect and close,Collect and close,تحصيل وإغلاق,Cobrar y cerrar,Receber e encerrar,收款并关闭,components/GroupControl.tsx,,translated
 Collect deposit,Collect deposit,تحصيل التأمين,Cobrar depósito de garantía,Receber depósito,收取押金,components/SecurityDepositPanel.tsx,,translated
-"Collect it below, or ask a Hotel Admin to let the group leave without paying.","Collect it below, or ask a Hotel Admin to let the group leave without paying.",,,,,components/CheckOutDialog.tsx,,needs_translation
 "Collect it, move it to a company or city ledger account, or write it off with approval.","Collect it, move it to a company or city ledger account, or write it off with approval.",حصّله، أو انقله إلى حساب شركة أو دفتر المدينة، أو اشطبه بموافقة.,"Cobre el saldo, transfiéralo a la cuenta de una empresa o registre su baja con autorización.","Colete-o, mova-o para uma conta contábil de empresa ou cidade ou dê baixa com aprovação.",收取、转入公司或城市挂账，或经批准核销。,,,translated
 Collect more,Collect more,تحصيل المزيد,Cobrar un importe adicional,Colete mais,继续收取,components/SecurityDepositPanel.tsx,,translated
 Collect now,Collect now,تحصيل الآن,Recoger ahora,Colete agora,立即收取,screens/HkLaundry.tsx; screens/Laundry.tsx,,translated
 Collect on booking,Collect on booking,التحصيل عند الحجز,Cobro al reservar,Cobrar na reserva,预订时收款,screens/BookingEngine.tsx,,translated
 Collect payment or settle,Collect payment or settle,حصّل المبلغ أو سوِّ الحساب,Cobrar o liquidar la cuenta,Cobrar ou liquidar,收款或结清,,,translated
-"Collect the group bill, or write the reason to let the group leave.","Collect the group bill, or write the reason to let the group leave.",,,,,components/CheckOutDialog.tsx,,needs_translation
 "Collect what is owed, refund overpayments, or send a corporate balance to the city ledger.","Collect what is owed, refund overpayments, or send a corporate balance to the city ledger.",حصّل المستحق، أو رد المبالغ الزائدة، أو أرسل رصيد الشركة إلى دفتر حسابات المدينة.,"Cobre el saldo pendiente, reembolse los pagos en exceso o transfiera el saldo corporativo a la cuenta por cobrar de la empresa.","Cobrar o que é devido, reembolsar pagamentos indevidos ou enviar um saldo corporativo para o city ledger.",收取欠款、退还多收，或将企业余额转入城市挂账。,,,translated
 "Collect, refund, move to the city ledger or write off with an allowance, then close the folio.","Collect, refund, move to the city ledger or write off with an allowance, then close the folio.",حصّل أو استرد أو انقل إلى دفتر المدينة أو اشطب بخصم تسوية، ثم أغلق الفاتورة.,"Cobre, reembolse, pase a cuentas por cobrar a empresas o cancele con una bonificación, y luego cierre el folio.","Receba o saldo, faça o reembolso, transfira para faturado (contas a receber) ou conceda desconto com autorização e feche o extrato.",收款、退款、转入城市挂账或用减免核销，然后关闭客账。,,,translated
 Collected,Collected,تم التحصيل,Cobrado,Coletado,已收取,screens/Dashboard.tsx; screens/Owner.tsx,,translated
@@ -3365,7 +3379,6 @@ Group bill,Group bill,فاتورة المجموعة,Cuenta del grupo,Fatura de g
 Group bill (room charges),Group bill (room charges),فاتورة المجموعة (رسوم الغرف),Cuenta del grupo (cargos de habitación),Fatura do grupo (diárias),团队账单（房费）,components/GroupControl.tsx,,translated
 "Group bill closed, invoice {v0}.","Group bill closed, invoice {v0}.",أُغلقت فاتورة المجموعة، رقم الفاتورة {v0}.,"Cuenta del grupo cerrada, factura {v0}.","Fatura de grupo liquidada, nota fiscal {v0}.",团队账单已关闭，发票 {v0}。,components/GroupControl.tsx,v0,translated
 Group bill stays open until the group is settled,Group bill stays open until the group is settled,تبقى فاتورة المجموعة مفتوحة حتى تسوية المجموعة,La cuenta del grupo queda abierta hasta liquidar el grupo,A fatura do grupo permanece aberta até a liquidação de todo o grupo,团队账单保持未结直至团队结清,components/CheckOutDialog.tsx,,translated
-Group bill still to pay,Group bill still to pay,,,,,components/CheckOutDialog.tsx,,needs_translation
 Group booking,Group booking,حجز مجموعة,Reserva de grupo,Reserva grupal,团队预订,screens/BanquetFunction.tsx,,translated
 Group Booking,Group Booking,حجز مجموعة,Reserva de grupo,Reserva Grupal,团队预订,,,translated
 Group booking with a main room,Group booking with a main room,حجز جماعي بغرفة رئيسية,Reserva de grupo con habitación principal,Reserva grupal com quarto principal,含主房的团队预订,components/BookingDialog.tsx,,translated
@@ -3935,7 +3948,6 @@ King,King,كينغ,King,Rei,大床,,,translated
 "King bed
 Lake view
 Free Wi-Fi","King bed
-Lake view
 Free Wi-Fi","سرير كينج
 إطلالة على البحيرة
 واي فاي مجاني","Cama king
@@ -4011,7 +4023,6 @@ Last price paid: each priced delivery replaces the cost. Average of purchases: t
 Last printed {at},Last printed {at},آخر طباعة {at},Última impresión {at},Última impressão {at},最近打印 {at},screens/KitchenPrinters.tsx,at,translated
 Last printed {n} ticket(s) at {time},Last printed {n} ticket(s) at {time},آخر طباعة {n} تذكرة في {time},Última impresión: {n} comandas a las {time},Última(s) {n} comanda(s) impressa(s) às {time},最近一次于 {time} 打印 {n} 张单据,screens/Kitchen.tsx,n time,translated
 Last push,Last push,آخر إرسال,Último envío,Último empurrão,最近推送,components/ChannelConnectionActions.tsx,,translated
-Last room of the group in house: the group bill is settled with this check-out.,Last room of the group in house: the group bill is settled with this check-out.,,,,,components/CheckOutDialog.tsx,,needs_translation
 Last stay,Last stay,آخر إقامة,Última estancia,Última estadia,最近住宿,,,translated
 Last used {when},Last used {when},آخر استخدام {when},Último uso {when},Última utilização {when},最近使用 {when},screens/settings/McpAccessPage.tsx,when,translated
 Last week,Last week,الأسبوع الماضي,La semana pasada,Semana passada,上周,screens/StockSummary.tsx,,translated
@@ -4098,7 +4109,6 @@ Link,Link,رابط,Enlace,Ligação,链接,screens/settings/cards.tsx,,translate
 Link copied.,Link copied.,,,,,components/ICalFeedActions.tsx,,needs_translation
 Link sent,Link sent,تم إرسال الرابط,Enlace enviado,Link enviado,链接已发送,components/DepositPanel.tsx,,translated
 Linked to Kamra Connect.,Linked to Kamra Connect.,مرتبط بـ Kamra Connect.,Vinculado a Kamra Connect.,Vinculado ao Kamra Connect.,已关联 Kamra Connect。,screens/settings/cards.tsx,,translated
-Linked: {n} more,Linked: {n} more,مرتبطة: {n} أخرى,Vinculados: {n} más,Vinculados: mais {n},关联：另有 {n} 张,screens/Tickets.tsx,n,translated
 List the guests in house now with their rooms.,List the guests in house now with their rooms.,اعرض النزلاء المقيمين الآن مع غرفهم.,Enumera los huéspedes alojados ahora con sus habitaciones.,Liste os hóspedes no hotel agora com seus quartos.,列出当前在住宾客及其客房。,,,translated
 List us on kamrapms.com as a Kamra property,List us on kamrapms.com as a Kamra property,أدرجنا في kamrapms.com كمنشأة تستخدم Kamra,Incluirnos en kamrapms.com como alojamiento Kamra,Listar-nos no kamrapms.com como propriedade Kamra,在 kamrapms.com 上将本酒店列为 Kamra 酒店,screens/settings/UsageReportingPage.tsx,,translated
 Listing,Listing,الإعلان,Anuncio,Anúncio,房源,screens/PublicBooking.tsx,,translated
@@ -5267,7 +5277,6 @@ or a quick preset:,or a quick preset:,أو إعداد سريع:,o seleccione un 
 "Or a screen, a feature (cash drop, night audit, BAR rates) or a setting.","Or a screen, a feature (cash drop, night audit, BAR rates) or a setting.",أو شاشة، أو ميزة (إيداع نقدي، تدقيق ليلي، أسعار BAR) أو إعداد.,"O una pantalla, una función (entrega de efectivo, auditoría nocturna, tarifas BAR) o una configuración.","Ou uma tela, um recurso (retirada de dinheiro, auditoria noturna, taxas BAR) ou uma configuração.",也可搜索界面、功能（现金投款、夜审、最优可用房价）或设置。,components/CommandPalette.tsx,,translated
 Or ask in your own words,Or ask in your own words,أو اسأل بكلماتك,O pregunte con sus propias palabras,Ou pergunte com suas palavras,或用你自己的话提问,screens/Assistant.tsx,,translated
 Or jump to any screen.,Or jump to any screen.,أو انتقل لأي شاشة.,O vaya directamente a cualquier pantalla.,Ou pule para qualquer tela.,或跳转到任意界面。,,,translated
-Or let the group leave without paying: the reason (logged with your name),Or let the group leave without paying: the reason (logged with your name),,,,,components/CheckOutDialog.tsx,,needs_translation
 or paste it below,or paste it below,أو الصقه أدناه,o péguela a continuación,ou cole abaixo,或在下方粘贴,screens/GoLiveImport.tsx,,translated
 Or pick another room,Or pick another room,أو اختر غرفة أخرى,O seleccione otra habitación,Ou escolha outro quarto,或另选客房,,,translated
 Or set the amount to 0: the stay goes on the bill and the guest pays at check-out.,Or set the amount to 0: the stay goes on the bill and the guest pays at check-out.,أو اجعل المبلغ 0: تُضاف الإقامة إلى الفاتورة ويدفع النزيل عند المغادرة.,También puede establecer el importe en 0: la estancia se carga a la cuenta y el huésped paga al registrar la salida.,Ou defina o valor como 0: a diária entra na fatura e o hóspede quita no check-out.,或将金额设为 0：住宿费用计入账单，宾客退房时支付。,components/BookingDialog.tsx,,translated
@@ -6129,7 +6138,6 @@ Remove one,Remove one,إزالة واحد,Quitar uno,Remover um,移除一个,scr
 Remove payment line,Remove payment line,إزالة سطر الدفع,Quitar línea de pago,Remover linha de pagamento,移除收款行,components/CheckOutDialog.tsx,,translated
 Remove photo,Remove photo,إزالة الصورة,Eliminar foto,Remover foto,移除照片,components/RoomTypeMedia.tsx,,translated
 Remove registration,Remove registration,إزالة التسجيل,Eliminar registro,Remover registro,移除注册,screens/settings/UsageReportingPage.tsx,,translated
-Remove room {n},Remove room {n},إزالة الغرفة {n},Quitar la habitación {n},Remover o quarto {n},移除房间 {n},screens/Tickets.tsx,n,translated
 Remove room {v0},Remove room {v0},إزالة الغرفة {v0},Eliminar habitación {v0},Remover quarto {v0},移除客房 {v0},components/BookingDialog.tsx,v0,translated
 Remove room row,Remove room row,إزالة صف الغرفة,Quitar fila de habitación,Remover linha de quarto,移除客房行,components/GroupBookingDialog.tsx,,translated
 Remove room type,Remove room type,إزالة نوع الغرفة,Quitar tipo de habitación,Remover tipo de quarto,移除房型,components/GroupControl.tsx,,translated
@@ -6505,8 +6513,6 @@ Same as room 1,Same as room 1,مثل الغرفة 1,Igual que la habitación 1,I
 Same day,Same day,في اليوم نفسه,Mismo día,Mesmo dia,当天,screens/RevenueReports.tsx,,translated
 Same for all rooms,Same for all rooms,,Repetir para todas las habitaciones,Repetir para todos os quartos,,screens/PublicBooking.tsx,,needs_translation
 Same price every night,Same price every night,السعر نفسه كل ليلة,Mismo precio todas las noches,Mesmo preço todas as noites,每晚同价,components/StayRates.tsx,,translated
-"Same problem in many rooms, like the Wi-Fi on a floor? Add them all: each room gets its own ticket, linked together.","Same problem in many rooms, like the Wi-Fi on a floor? Add them all: each room gets its own ticket, linked together.",نفس المشكلة في عدة غرف، مثل الواي فاي في طابق كامل؟ أضفها كلها: تحصل كل غرفة على تذكرتها، مرتبطة ببعضها.,"¿El mismo problema en varias habitaciones, como el Wi-Fi de una planta? Añádelas todas: cada habitación tiene su propio ticket, vinculados entre sí.","O mesmo problema em vários quartos, como o Wi-Fi de um andar? Adicione todos: cada quarto recebe o seu ticket, vinculados entre si.",多个房间同一问题，比如整层的 Wi-Fi？全部添加：每个房间各有一张工单，彼此关联。,screens/Tickets.tsx,,translated
-Same problem in other rooms,Same problem in other rooms,نفس المشكلة في غرف أخرى,El mismo problema en otras habitaciones,O mesmo problema em outros quartos,其他房间的同一问题,screens/Tickets.tsx,,translated
 Same type,Same type,نفس النوع,Mismo tipo,Mesmo tipo,同房型,components/RoomChangeDialog.tsx,,translated
 Sandbox,Sandbox,بيئة الاختبار,Entorno de pruebas,Caixa de areia,沙箱,,,translated
 Sangeet stage - who pays?,Sangeet stage - who pays?,مسرح حفل السانجيت: من يدفع؟,Escenario para la celebración: ¿quién paga?,Palco Sangeet - quem paga?,婚前音乐会舞台 - 谁付费？,screens/BanquetFunction.tsx,,translated
@@ -6869,6 +6875,8 @@ Shows the fee before anything happens,Shows the fee before anything happens,يع
 Sign & complete check-in,Sign & complete check-in,وقّع وأكمل تسجيل الوصول,Firma y completa el registro de entrada,Assine e conclua o check-in,签名并完成入住,screens/PublicCheckin.tsx,,translated
 Sign here,Sign here,وقّع هنا,Firme aquí,Assine aqui,在此签名,components/SignaturePad.tsx,,translated
 Sign in,Sign in,تسجيل الدخول,Iniciar sesión,Entrar,登录,screens/Login.tsx,,translated
+Sign in with {name},Sign in with {name},تسجيل الدخول باستخدام {name},Iniciar sesión con {name},Entrar com {name},使用 {name} 登录,screens/Login.tsx,name,translated
+"Two-step verification is done by your provider, not by Kamra.","Two-step verification is done by your provider, not by Kamra.",التحقق بخطوتين يتم لدى مزوّد تسجيل الدخول لديك، وليس في Kamra.,"La verificación en dos pasos la hace su proveedor, no Kamra.","A verificação em duas etapas é feita pelo seu provedor, não pelo Kamra.",两步验证由您的登录服务商完成，而不是 Kamra。,screens/Login.tsx,,translated
 Sign out,Sign out,تسجيل الخروج,Cerrar sesión,Sair,退出登录,AppShell.tsx; screens/HkApp.tsx,,translated
 sign the printed card,sign the printed card,وقّع على البطاقة المطبوعة,firmar la ficha impresa,assinar o cartão impresso,在打印卡上签名,screens/RegistrationCard.tsx,,translated
 Sign-in failed,Sign-in failed,فشل تسجيل الدخول,Error al iniciar sesión,Falha no login,登录失败,screens/Agents.tsx,,translated
@@ -7114,9 +7122,6 @@ Free Parking
 Complimentary Wi-Fi
 Fine-dining Restaurant
 Spa & Wellness","Swimming Pool
-Free Parking
-Complimentary Wi-Fi
-Fine-dining Restaurant
 Spa & Wellness","مسبح
 موقف سيارات مجاني
 واي فاي مجاني
@@ -8294,3 +8299,16 @@ ZATCA: still needed for valid e-invoices - {fields}.,ZATCA: still needed for val
 "Zero balance: use Quick check out above, or Check out on the row.","Zero balance: use Quick check out above, or Check out on the row.",رصيد صفري: استخدم المغادرة السريعة أعلاه، أو تسجيل المغادرة في الصف.,Saldo cero: utilice Salida rápida arriba o Registrar salida en la fila.,Saldo zero: use Check-out rápido acima ou Check-out na linha.,余额为零：使用上方「快速退房」，或在行上点击「退房」。,,,translated
 Zero-rate and complimentary rooms,Zero-rate and complimentary rooms,غرف بسعر صفر ومجانية,Habitaciones con tarifa cero y de cortesía,Quartos cortesia ou com diária zerada,零房价与免单客房,screens/AuditPack.tsx,,translated
 Zero-rated on purpose,Zero-rated on purpose,خاضع لنسبة صفرية عمدًا,Tasa cero aplicada intencionalmente,Classificação zero propositalmente,确认为零税率,screens/BanquetFunction.tsx,,translated
+Alert again,Alert again,,,,,components/RoomItemsCheck.tsx,,needs_translation
+Alerts are blocked for this site. Allow notifications in the browser's settings.,Alerts are blocked for this site. Allow notifications in the browser's settings.,,,,,screens/HkApp.tsx,,needs_translation
+Get a ring on this phone when a room needs a check.,Get a ring on this phone when a room needs a check.,,,,,screens/HkApp.tsx,,needs_translation
+No housekeeping phone has alerts on. Please call housekeeping.,No housekeeping phone has alerts on. Please call housekeeping.,,,,,components/RoomItemsCheck.tsx,,needs_translation
+Nobody has answered {of} phone alerts. Please call housekeeping.,Nobody has answered {of} phone alerts. Please call housekeeping.,,,,,components/RoomItemsCheck.tsx,of,needs_translation
+Phone alert {sent} of {of} sent.,Phone alert {sent} of {of} sent.,,,,,components/RoomItemsCheck.tsx,sent of,needs_translation
+Phone alerts need an https address.,Phone alerts need an https address.,,,,,screens/HkApp.tsx,,needs_translation
+Ringing housekeeping phones…,Ringing housekeeping phones…,,,,,components/RoomItemsCheck.tsx,,needs_translation
+"This browser can't ring. On an iPhone, add this app to the Home Screen and open it from there.","This browser can't ring. On an iPhone, add this app to the Home Screen and open it from there.",,,,,screens/HkApp.tsx,,needs_translation
+This phone rings for room checks.,This phone rings for room checks.,,,,,screens/HkApp.tsx,,needs_translation
+Turn on alerts,Turn on alerts,,,,,screens/HkApp.tsx,,needs_translation
+This device rings for new orders.,This device rings for new orders.,,,,,components/KitchenAlerts.tsx,,needs_translation
+Get a ring on this device when a new order comes in.,Get a ring on this device when a new order comes in.,,,,,components/KitchenAlerts.tsx,,needs_translation

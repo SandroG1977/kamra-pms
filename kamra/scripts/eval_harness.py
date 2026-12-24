@@ -944,6 +944,30 @@ def t15():
 		pass  # expected refusal
 
 
+@check("profiles: merge takes the duplicate's log entries, reviews and ID file along")
+def t_guest_merge_moves_everything():
+	from frappe.utils.file_manager import save_file
+
+	from kamra import api, privacy
+	dup = _guest("Eval Twin Dup", "+91 70000 00018")
+	keep = _guest("Eval Twin Keep", "+91 70000 00019")
+	privacy.set_marketing_consent(dup, 1, "Desk")  # leaves a log entry
+	review = frappe.new_doc("Guest Review")
+	review.update({"name": f"EVAL-REV-{frappe.generate_hash(length=6)}", "guest": dup})
+	review.db_insert()
+	scan = save_file(fname=f"eval-id-{dup}.txt", content=b"eval", dt="Guest", dn=dup,
+	                 df="id_file", is_private=1)
+	frappe.db.set_value("Guest", dup, "id_file", scan.file_url)
+
+	api.merge_guests(dup, keep)
+	assert not frappe.db.exists("Guest", dup), "duplicate survived"
+	assert frappe.db.get_value("Guest Review", review.name, "guest") == keep
+	assert not frappe.db.exists(
+		"Agent Action Log", {"reference_doctype": "Guest", "reference_name": dup})
+	assert frappe.db.get_value("Guest", keep, "id_file") == scan.file_url
+	assert frappe.db.get_value("File", scan.name, "attached_to_name") == keep
+
+
 @check("profiles: merge repoints stays & money intact; anonymize keeps books")
 def t16():
 	from kamra import api
@@ -4882,6 +4906,130 @@ def t_room_check_before_checkout():
 		frappe.clear_cache()
 
 
+@check("room check: a switched-on phone is alerted at once, and no more once someone takes the room")
+def t_room_check_alerts():
+	import base64
+	from unittest.mock import patch
+
+	from cryptography.hazmat.primitives.asymmetric import ec
+	from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+	from kamra import api, push, room_alerts
+	from kamra import room_assets as ra
+	from kamra.settings import save_settings
+	res = _res(_guest("Eval Room Alert", "+91 70000 00989"), "2036-11-20", "2036-11-22", ROOM)
+	res.status = "Checked In"
+	res.save(ignore_permissions=True)
+	frappe.db.savepoint("room_alerts")
+	try:
+		ra.save_asset_item(res.property, "Eval Alert Towel", "Bathroom", quantity=2, rooms=[res.room])
+		save_settings(res.property, "housekeeping",
+		              {"hk_room_check_before_checkout": 1, "hk_room_check_alerts": 1})
+		frappe.db.delete(push.DOCTYPE)
+		key = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+			Encoding.X962, PublicFormat.UncompressedPoint)
+		text = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+		push.subscribe("https://fcm.googleapis.com/fcm/send/eval", text(key), text(b"0123456789abcdef"))
+		posted = []
+
+		def run_now(method, **kw):
+			if method == "kamra.room_alerts.ring":
+				room_alerts.ring(**{k: v for k, v in kw.items() if k in ("task", "skip_gap")})
+
+		with patch.object(push, "_post", lambda url, data, headers: posted.append(url) or 201), \
+				patch.object(frappe, "enqueue", run_now):
+			task = ra.request_room_check(res.name)["task"]
+			assert len(posted) == 1, posted
+			api.hk_claim_task(task)
+			frappe.db.set_value("Housekeeping Task", task, "last_alert_at", None, update_modified=False)
+			room_alerts.ring(task)
+			assert len(posted) == 1, "a taken room must not ring"
+	finally:
+		frappe.db.rollback(save_point="room_alerts")
+		frappe.clear_cache()
+
+
+@check("kitchen alert: a sent order rings the kitchen's device, not a housekeeping phone, again while nobody has started it, and never after Start")
+def t_kitchen_order_alerts():
+	import base64
+	from unittest.mock import patch
+
+	from cryptography.hazmat.primitives.asymmetric import ec
+	from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+	from kamra import kitchen_alerts, pos, push
+	from kamra.settings import save_settings
+	outlet = frappe.get_doc({
+		"doctype": "POS Outlet", "property": P, "outlet_name": "Eval Alert Cafe",
+		"outlet_type": "Restaurant", "gst_rate": 5, "kot_mode": "Kitchen presses Start",
+	}).insert(ignore_permissions=True).name
+	dish = frappe.get_doc({
+		"doctype": "Menu Item", "property": P, "outlet": outlet, "item_name": "Eval Alert Soup",
+		"category": "Food", "price": 100, "is_veg": 1, "available": 1, "prep_station": "Kitchen",
+	}).insert(ignore_permissions=True).name
+	frappe.db.savepoint("kitchen_alerts")
+	try:
+		save_settings(P, "fnb", {"pos_kitchen_alerts": 1})
+		frappe.db.delete(push.DOCTYPE)
+		key = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+			Encoding.X962, PublicFormat.UncompressedPoint)
+		text = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+		tablet, phone = ("https://fcm.googleapis.com/fcm/send/eval-kitchen",
+		                 "https://fcm.googleapis.com/fcm/send/eval-rooms")
+		push.kitchen_subscribe(tablet, text(key), text(b"0123456789abcdef"))
+		push.subscribe(phone, text(key), text(b"0123456789abcdef"))
+		posted = []
+
+		def later(order):
+			frappe.db.set_value("POS Order", order, "last_alert_at", None, update_modified=False)
+			kitchen_alerts.ring(order)
+
+		with patch.object(push, "_post", lambda url, data, headers: posted.append(url) or 201), \
+				patch.object(frappe, "enqueue", lambda method, **kw: kitchen_alerts.ring(kw["order"])
+				             if method == "kamra.kitchen_alerts.ring" else None):
+			order = pos.send_order(outlet, [{"menu_item": dish, "qty": 1}], table_no="K1")["order"]
+			assert posted == [tablet], posted
+			later(order)
+			assert posted == [tablet, tablet], "nobody started it, so it rings again"
+			pos.accept_ticket(order)
+			later(order)
+			assert len(posted) == 2, "a started order must not ring"
+	finally:
+		frappe.db.rollback(save_point="kitchen_alerts")
+		frappe.clear_cache()
+
+
+@check("push: a person keeps their five newest phones, and each phone's secret is kept encrypted and goes with it")
+def t_push_subscription_limits():
+	import base64
+
+	from cryptography.hazmat.primitives.asymmetric import ec
+	from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+	from frappe.utils.password import get_decrypted_password
+
+	from kamra import push
+	frappe.db.savepoint("push_limits")
+	try:
+		text = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+		key = text(ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+			Encoding.X962, PublicFormat.UncompressedPoint))
+		secret = text(b"0123456789abcdef")
+		frappe.db.delete(push.DOCTYPE)
+		urls = [f"https://fcm.googleapis.com/fcm/send/eval-limit-{i}" for i in range(push.MAX_PER_USER + 1)]
+		for url in urls:
+			push.subscribe(url, key, secret)
+		left = set(frappe.get_all(push.DOCTYPE, filters={"user": frappe.session.user}, pluck="endpoint"))
+		assert left == set(urls[1:]), left
+		name = frappe.db.get_value(push.DOCTYPE, {"endpoint": urls[-1]})
+		assert frappe.db.get_value(push.DOCTYPE, name, "auth_secret") != secret, "the secret sits in the row"
+		assert get_decrypted_password(push.DOCTYPE, name, "auth_secret") == secret
+		kept = frappe.db.sql("select count(*) from `__Auth` where doctype=%s", push.DOCTYPE)[0][0]
+		assert kept == push.MAX_PER_USER, f"{kept} secrets for {push.MAX_PER_USER} phones"
+	finally:
+		frappe.db.rollback(save_point="push_limits")
+		frappe.clear_cache()
+
+
 @check("checkout: the last room of a group can't leave while the group bill is owed, whatever an agent says; paid, it can")
 def t_group_bill_blocks_last_checkout():
 	from kamra import api
@@ -5468,9 +5616,18 @@ def t97():
 	# the copilot's chat path writes its audit line
 	from kamra import assistant
 	before = frappe.db.count("Agent Action Log", {"action_type": "copilot_create_booking"})
-	assistant._run_tool("create_booking", {
+	held = assistant._run_tool("create_booking", {
 		"guest_name": "Eval Chat Guest", "room_type": "EVL",
 		"check_in_date": "2031-05-01", "check_out_date": "2031-05-02"}, P)
+	assert held["status"] == "awaiting_confirmation", held  # chat books only on Confirm
+	assert frappe.db.count("Agent Action Log", {"action_type": "copilot_create_booking"}) == before
+	frappe.flags.kamra_chat_confirmed = True
+	try:
+		assistant._run_tool("create_booking", {
+			"guest_name": "Eval Chat Guest", "room_type": "EVL",
+			"check_in_date": "2031-05-01", "check_out_date": "2031-05-02"}, P)
+	finally:
+		frappe.flags.kamra_chat_confirmed = False
 	assert frappe.db.count("Agent Action Log", {"action_type": "copilot_create_booking"}) == before + 1
 
 	# a row that can't validate is retried minimally and reported, not dropped
@@ -5566,8 +5723,12 @@ def t103():
 	args = {"guest_name": "Eval Chat Retry", "room_type": "EVL",
 	        "check_in_date": "2031-09-01", "check_out_date": "2031-09-02"}
 	before = frappe.db.count("Agent Action Log", {"action_type": "copilot_create_booking"})
-	first = assistant._run_tool("create_booking", dict(args), P)
-	again = assistant._run_tool("create_booking", dict(args), P)
+	frappe.flags.kamra_chat_confirmed = True  # as if staff pressed Confirm each time
+	try:
+		first = assistant._run_tool("create_booking", dict(args), P)
+		again = assistant._run_tool("create_booking", dict(args), P)
+	finally:
+		frappe.flags.kamra_chat_confirmed = False
 	assert again["reservation"] == first["reservation"] and again.get("duplicate_of_recent"), again
 	assert frappe.db.get_value("Reservation", first["reservation"], "source") == "AI Agent"
 	assert frappe.db.count("Agent Action Log", {
@@ -8573,7 +8734,7 @@ def t316():
 	assert services_tax_rate(pack_for_country("India"), P) == 18.0
 	for country in ("India", "Saudi Arabia", "United Arab Emirates", "Malaysia",
 	                "Thailand", "Indonesia", "Brazil", "Nicaragua", "Germany",
-	                "Philippines"):
+	                "Philippines", "Laos"):
 		# no property: the pack's statutory default (P is an Indian hotel
 		# whose 5% room types would otherwise steer the VAT packs)
 		pack = pack_for_country(country)
@@ -9676,6 +9837,151 @@ def t_checkout_three_decimals():
 		frappe.clear_document_cache("Property", P)
 
 
+@check("till: a three-decimal currency is paid and recorded to the third decimal")
+def t_till_three_decimals():
+	from kamra import pos
+	was = frappe.db.get_value("Property", P, "currency")
+	frappe.db.set_value("Property", P, "currency", "OMR")
+	frappe.clear_document_cache("Property", P)
+	try:
+		outlet = frappe.get_doc({
+			"doctype": "POS Outlet", "property": P, "outlet_name": "Eval Fils Cafe",
+			"outlet_type": "Restaurant", "gst_rate": 0,
+		}).insert(ignore_permissions=True).name
+		item = frappe.get_doc({
+			"doctype": "Menu Item", "property": P, "outlet": outlet,
+			"item_name": "Eval Fils Tea", "category": "Food", "price": 12.345,
+			"is_veg": 1, "available": 1, "prep_station": "Kitchen",
+		}).insert(ignore_permissions=True).name
+		order = pos.create_order(outlet, [{"menu_item": item, "qty": 1}], table_no="E3")["order"]
+		pos.pay_order(order, "Cash")
+		paid = float(frappe.db.get_value("POS Order", order, "paid_amount"))
+		assert abs(paid - 12.345) < 1e-6, ("recorded as paid", paid)
+	finally:
+		frappe.db.set_value("Property", P, "currency", was)
+		frappe.clear_document_cache("Property", P)
+
+
+@check("levy: a three-decimal currency keeps the third decimal of an extra's levy and of a restaurant's service charge")
+def t_levy_three_decimals():
+	from kamra import api, pos
+	fields = ["currency", "room_levy_percent", "room_levy_basis", "levy_room_only",
+	          "rates_include_levy", "rates_include_tax"]
+	saved = frappe.db.get_value("Property", P, fields, as_dict=True)
+
+	def hotel(currency):
+		frappe.db.set_value("Property", P, {
+			"currency": currency, "room_levy_percent": 17,
+			"room_levy_basis": "Percent of room rate", "levy_room_only": 0,
+			"rates_include_levy": 0, "rates_include_tax": 0})
+		frappe.clear_document_cache("Property", P)
+
+	def levies(number, phone, outlet, item):
+		"""(the levy on a 0.700 extra, the levy on a 0.700 restaurant bill)"""
+		_res, folio = _settle_stay(number, phone)
+		api.add_folio_charge(folio, "Misc", "eval soft drink", 0.7, gst_rate=0, levy=1)
+		extra = next(c.amount for c in frappe.get_doc("Folio", folio).charges
+		             if c.charge_type == "Room Levy")
+		order = pos.create_order(outlet, [{"menu_item": item, "qty": 1}],
+		                         table_no=number)["order"]
+		return extra, frappe.db.get_value("POS Order", order, "levy_amount")
+
+	try:
+		hotel("OMR")
+		outlet = frappe.get_doc({
+			"doctype": "POS Outlet", "property": P, "outlet_name": "Eval Levy Cafe",
+			"outlet_type": "Restaurant", "gst_rate": 5, "levy_label": "Service charge",
+			"levy_percent": 17, "levy_taxable": 1}).insert(ignore_permissions=True).name
+		item = frappe.get_doc({
+			"doctype": "Menu Item", "property": P, "outlet": outlet,
+			"item_name": "Eval Soft Drink", "category": "Drinks", "price": 0.7,
+			"is_veg": 1, "available": 1, "prep_station": "Bar",
+		}).insert(ignore_permissions=True).name
+		# 17% of 0.700 is 0.119: a thousandth less than 0.12
+		got = levies("ELV3", "+968 9000 0791", outlet, item)
+		assert got == (0.119, 0.119), got
+		# a two-decimal currency is worked to the cent, as before
+		hotel("INR")
+		got = levies("ELV2", "+91 70000 00791", outlet, item)
+		assert got == (0.12, 0.12), got
+	finally:
+		frappe.db.set_value("Property", P, dict(saved))
+		frappe.clear_document_cache("Property", P)
+
+
+@check("recreation: a visit charged to a room carries the property's tax on services")
+def t_recreation_visit_tax():
+	from kamra import recreation
+	saved = frappe.db.get_value("Property", P, ["country", "gst_rate_low"], as_dict=True)
+	# no pack for Oman: its one flat rate is the property's
+	frappe.db.set_value("Property", P, {"country": "Oman", "gst_rate_low": 5})
+	frappe.clear_document_cache("Property", P)
+	try:
+		res, folio = _settle_stay("ERV1", "+968 9000 0792")
+		gym = frappe.get_doc({
+			"doctype": "Recreation Facility", "property": P, "facility_name": "Eval Gym",
+			"category": "Gym", "capacity": 5, "access": "Paid", "price": 200, "status": "Open",
+		}).insert(ignore_permissions=True)
+		assert recreation.check_in(gym.name, reservation=res.name)["payment_mode"] == "Folio"
+		row = frappe.db.get_value("Folio Charge", {"parent": folio, "charge_type": "Misc"},
+		                          ["amount", "gst_rate", "total"], as_dict=True)
+		assert (row.amount, row.gst_rate, row.total) == (200, 5, 210), row
+	finally:
+		frappe.db.set_value("Property", P, dict(saved))
+		frappe.clear_document_cache("Property", P)
+
+
+@check("recreation: a walk-in pays the tax on services a guest's bill adds to the same visit")
+def t_recreation_walk_in_tax():
+	from kamra import recreation
+	saved = frappe.db.get_value("Property", P, ["country", "gst_rate_low"], as_dict=True)
+	frappe.db.set_value("Property", P, {"country": "Oman", "gst_rate_low": 5})
+	frappe.clear_document_cache("Property", P)
+	try:
+		gym = frappe.get_doc({
+			"doctype": "Recreation Facility", "property": P, "facility_name": "Eval Walk-in Gym",
+			"category": "Gym", "capacity": 5, "access": "Paid", "price": 200, "status": "Open",
+		}).insert(ignore_permissions=True)
+		who = recreation.register_customer(P, "Eval Walk-in")["name"]
+		walk = recreation.check_in(gym.name, customer=who)
+		paid = {k: walk.get(k) for k in ("payment_mode", "amount", "tax")}
+		assert paid == {"payment_mode": "Cash", "amount": 200, "tax": 10}, walk
+		receipt = recreation.receipt(walk["name"])
+		assert (receipt["tax"], receipt["total"]) == (10, 210), receipt
+	finally:
+		frappe.db.set_value("Property", P, dict(saved))
+		frappe.clear_document_cache("Property", P)
+
+
+@check("messages: a three-decimal currency keeps its third decimal in refusals and the log")
+def t_money_digits_in_messages():
+	from kamra import api, deposit
+	from kamra import folio as folio_mod
+	from kamra.localization import money_text
+	was = frappe.db.get_value("Property", P, "currency")
+	frappe.db.set_value("Property", P, "currency", "OMR")
+	frappe.clear_document_cache("Property", P)
+	try:
+		assert money_text(P, 1.125).endswith("1.125"), money_text(P, 1.125)
+		res, folio = _settle_stay("EMD3", "+968 9000 0754")
+		api.add_folio_charge(folio, "Laundry", "eval baisa laundry", 1.125, gst_rate=0)
+		owed = float(frappe.db.get_value("Folio", folio, "balance"))
+		try:
+			folio_mod.close_folio(folio)
+			raise AssertionError("closed a bill that is still owed")
+		except frappe.ValidationError as e:
+			assert f"{owed:,.3f} is still owed" in str(e), (owed, str(e))
+		deposit.collect_deposit(res.name, 2.345)
+		try:
+			deposit.refund_deposit(res.name, 50)
+			raise AssertionError("refunded more than is held")
+		except frappe.ValidationError as e:
+			assert "Only 2.345 of the deposit is still held" in str(e), str(e)
+	finally:
+		frappe.db.set_value("Property", P, "currency", was)
+		frappe.clear_document_cache("Property", P)
+
+
 # ── guided check-in (t350-t355) ──────────────────────────────────────────
 
 class _steps_enforced:
@@ -9862,6 +10168,41 @@ def t352():
 	with _as_user(FD):
 		ci.set_room_charges(res.name, 1)
 	assert _in_house_stay(P, room, None)[1] == res.name
+
+
+@check("hotel phones: an answered outside call is priced from the rates and posted once to the stay as "
+       "Telephone; an emergency call is logged with the room")
+def t_hotel_phones():
+	from kamra import pbx, pbx_api
+	from kamra.api import check_in
+	room = _ci_room("GPH1")
+	res = _ci_stay("Eval Phones", "+91 70048 39001", room=room)
+	check_in(res.name)
+	made = []  # the phone records this check makes, removed again so later checks see no phone system
+	try:
+		if not frappe.db.exists("Phone System", {"property": P}):
+			made.append(frappe.get_doc({"doctype": "Phone System", "property": P, "adapter": "none",
+			                            "enabled": 1}).insert(ignore_permissions=True))
+		made.append(frappe.get_doc({"doctype": "Phone Extension", "property": P, "extension": "7391", "kind": "Room",
+		                            "room": room, "enabled": 1}).insert(ignore_permissions=True))
+		made.append(frappe.get_doc({"doctype": "Phone Rate", "property": P, "label": "Eval international", "enabled": 1,
+		                            "zone": "International", "step_seconds": 60, "step_price": 2}).insert(
+			ignore_permissions=True))
+		pbx.sync_room(P, room)
+		started = str(frappe.utils.now_datetime())
+		out = pbx_api.call_finished(P, "eval-call-1", "7391", "+442079460958", answered_seconds=61, started_at=started)
+		assert (out["status"], out["amount"], out["reservation"]) == ("Posted", 4, res.name), out
+		assert pbx_api.call_finished(P, "eval-call-1", "7391", "+442079460958", answered_seconds=61)["duplicate"]
+		lines = frappe.get_all("Folio Charge", filters={"reservation": res.name, "charge_type": "Telephone"},
+		                       pluck="amount")
+		assert [float(x) for x in lines] == [4.0], lines
+		e = pbx_api.emergency(P, "7391", "112", linkedid="eval-e-1")
+		assert frappe.db.get_value("Phone Emergency Call", e["emergency"], ["room", "reservation"]) == (room, res.name)
+	finally:
+		for doctype in ("Phone Call", "Phone Emergency Call"):
+			frappe.db.delete(doctype, {"property": P, "extension": "7391"})
+		for doc in reversed(made):
+			frappe.delete_doc(doc.doctype, doc.name, ignore_permissions=True, force=True)
 
 
 @check("guided check-in: property SOP sets what is required; GRC default follows the pack; deposit step when a policy is set")
@@ -11510,6 +11851,53 @@ def t_nicaragua_pack():
 		frappe.clear_document_cache("Property", "EVAL Nicaragua Hotel")
 
 
+
+@check("Laos pack: VAT 10%, kip, TIN and Region list entry")
+def t_laos_pack():
+	from kamra.api import _apply_country_defaults
+	from kamra.localization import pack_for, supported_countries
+	from kamra.pricing import quote
+
+	sp = "laos_pack_state"
+	frappe.db.savepoint(sp)
+	try:
+		values = {"property_name": "EVAL Laos Hotel", "country": "Lao Peoples Democratic Republic",
+		          "city": "Vientiane", "rates_include_tax": 0, "room_levy_percent": 0}
+		_apply_country_defaults(values)
+		assert values["currency"] == "LAK", values
+		assert values["timezone"] == "Asia/Vientiane", values
+		assert values["gst_rate_low"] == 10, values
+		prop = frappe.get_doc({"doctype": "Property", **values}).insert(ignore_permissions=True)
+		rt = frappe.get_doc({
+			"doctype": "Room Type", "property": prop.name,
+			"room_type_code": "STD", "room_type_name": "Standard",
+			"base_price": 500000, "base_occupancy": 2,
+			"adults_capacity": 2, "children_capacity": 1,
+		}).insert(ignore_permissions=True)
+		pack = pack_for(prop.name)
+		assert pack.__name__ == "kamra.localization.laos", pack.__name__
+		assert "Lao Peoples Democratic Republic" in {row["country"] for row in supported_countries()}
+		q = quote(prop.name, rt.name, "2031-06-01", "2031-06-02", 2, 0)
+		assert q["nightly"][0]["gst_rate"] == 10, q
+		assert round(q["tax_amount"], 2) == 50000, q
+		assert round(q["amount_after_tax"], 2) == 550000, q
+		assert q["room_levy"] == 0, q
+		assert pack.fnb_tax_rate(prop.name) == pack.services_tax_rate(prop.name) == 10
+		loc = pack.locale(prop)
+		assert (loc["currency"], loc["currency_symbol"]) == ("LAK", "₭"), loc
+		ctx = pack.invoice_context(prop)
+		assert (ctx["tax_label"], ctx["tax_id_label"]) == ("VAT", "TIN"), ctx
+
+		# tax-inclusive rates: VAT is 10/110 of the gross
+		frappe.db.set_value("Property", prop.name, "rates_include_tax", 1)
+		frappe.clear_document_cache("Property", prop.name)
+		gross = quote(prop.name, rt.name, "2031-06-01", "2031-06-02", 2, 0)
+		assert round(gross["amount_after_tax"], 2) == 500000, gross
+		assert round(gross["tax_amount"], 2) == 45454.55, gross
+	finally:
+		frappe.db.rollback(save_point=sp)
+		frappe.clear_document_cache("Property", "EVAL Laos Hotel")
+
 @check("Singapore pack: 10% service charge then 9% GST on both, Tax Invoice, posted and invoiced")
 def t_singapore_pack():
 	from kamra import api
@@ -12324,6 +12712,42 @@ def t_ar_tax_withheld():
 	assert abs(float(frappe.db.get_value("City Ledger Account", acct, "balance")) - owed) < 0.01
 	_assert_company_ar(acct)
 
+@check("money calculations keep the currency's decimals: a dinar hotel's company bill, credit check, supplier bill and foreign cash lose no fil")
+def t_money_calculations_keep_the_decimals():
+	from frappe.utils import add_days, nowdate
+
+	from kamra import credit, ledger, payables
+	was = frappe.db.get_value("Property", P, "currency")
+	frappe.db.set_value("Property", P, "currency", "KWD")
+	frappe.clear_document_cache("Property", P)
+	try:
+		corp = _credit_corp("EVAL Dinar Corp")
+		acct, f, owed = _ar_bill("Eval Dinar Bill", "+91 70000 05795", 22, "L5795", corp, 12.345)
+		assert owed == 12.345, ("the bill moved to the company's account", owed)
+		out = ledger.city_ledger_settle(acct, 5.006)
+		assert out["applied"] == [{"folio": f, "amount": 5.006}], out["applied"]
+		assert out["balance"] == 7.339, out["balance"]
+		view = ledger.city_ledger_account(acct)
+		assert [r["outstanding"] for r in view["open_items"]] == [7.339], view["open_items"]
+		assert ledger.locked_account_figures(acct)["ar_balance"] == 7.339
+		# one fil over the limit is over it: the limit is held to the fil
+		frappe.db.set_value("City Ledger Account", acct, "credit_limit", 14.994)
+		check = credit.check_company_credit(corp, P, 7.656)
+		assert (check["exposure"], check["over_limit_by"]) == (14.995, 0.001), check
+		# the supplier's bill and what is paid on it
+		vendor = payables.save_vendor(P, "Eval Dinar Grocer")["vendor"]
+		bill = payables.create_vendor_bill(P, vendor, add_days(nowdate(), -1), 12.345, tax_rate=5)
+		assert (bill["amount"], bill["tax_amount"], bill["total"]) == (12.345, 0.617, 12.962), bill
+		payables.approve_vendor_bill(bill["name"])
+		part = payables.pay_vendor_bill(bill["name"], 5.006)
+		assert (part["paid"], part["outstanding"]) == (5.006, 7.956), part
+		# foreign cash: the hotel's amount to the fil, the guest's to the foreign cents
+		assert ledger.fx_to_home(100, 0.30825, 3) == 30.825
+		assert ledger.home_to_fx(12.345, 0.30825, 2) == 40.05
+	finally:
+		frappe.db.set_value("Property", P, "currency", was)
+		frappe.clear_document_cache("Property", P)
+
 @check("till close: note-by-note count adds up to the counted cash; session read API and MCP tools return the reconciliation")
 def t_cash_count():
 	from kamra import api, cashier
@@ -12857,6 +13281,85 @@ def t_change_booking_guest():
 		assert "before check-in" in str(e), e
 	finally:
 		frappe.db.set_value("Reservation", res.name, "status", "Confirmed")
+
+
+@check("a guest's name can be edited in place before and after check-in, syncing linked stays and folios without creating a new profile")
+def t_update_guest_name():
+	from kamra.api import create_booking, update_guest_name
+	out = create_booking(P, RT, "2033-11-10", "2033-11-12", "Eval Typo Guest", phone="+91 70000 00645")
+	res = frappe.get_doc("Reservation", out["reservation"])
+	guest_id = res.guest
+	profiles_before = frappe.db.count("Guest")
+	try:
+		upd = update_guest_name("Eval Renamed Guest", reservation=res.name, reason="typo")
+		res.reload()
+		assert upd["ok"] and upd["changed"] is True, upd
+		assert upd["guest"] == guest_id, (upd, guest_id)
+		assert frappe.db.count("Guest") == profiles_before
+		assert res.guest_name == "Eval Renamed Guest", res.guest_name
+		assert frappe.db.get_value("Guest", guest_id, "full_name") == "Eval Renamed Guest"
+		assert frappe.db.exists("Agent Action Log", {
+			"reference_name": res.name, "action_type": "update_guest_name"})
+
+		same = update_guest_name("Eval Renamed Guest", reservation=res.name)
+		assert same["ok"] and same["changed"] is False, same
+
+		frappe.db.set_value("Reservation", res.name, "status", "Checked In")
+		after = update_guest_name("Eval CheckedIn Name", reservation=res.name)
+		res.reload()
+		assert after["ok"] and after["changed"] is True, after
+		assert res.guest_name == "Eval CheckedIn Name", res.guest_name
+		assert frappe.db.get_value("Guest", guest_id, "full_name") == "Eval CheckedIn Name"
+
+		for bad in ("Bad\nName", "A" * 141):
+			try:
+				update_guest_name(bad, reservation=res.name)
+				raise AssertionError(f"invalid guest name was accepted: {bad!r}")
+			except frappe.ValidationError:
+				pass
+	finally:
+		frappe.db.set_value("Reservation", res.name, "status", "Confirmed")
+
+
+@check("a booking's source is corrected before check-in: the site's commission follows, the price never moves")
+def t_change_booking_source():
+	from frappe.utils import flt
+
+	from kamra.api import change_booking_source, create_booking
+	site = f"Eval Source Site {frappe.generate_hash(length=6)}"
+	agent = frappe.get_doc({"doctype": "Travel Agent", "agent_name": site,
+		"agent_type": "OTA", "commission_pct": 12}).insert(ignore_permissions=True)
+	out = create_booking(P, RT, "2034-02-10", "2034-02-12", "Eval Source Guest", phone="+91 70000 00981")
+	res = frappe.get_doc("Reservation", out["reservation"])
+	price, base = res.amount_after_tax, frappe.db.get_value("Room Type", RT, "base_price")
+	try:
+		# the rate card moved since the booking was priced: a re-price would show
+		frappe.db.set_value("Room Type", RT, "base_price", flt(base) * 2)
+		frappe.db.set_value("Reservation", res.name, "rate_lock_key", "stale")
+		change_booking_source(res.name, booked_via=site, ota_ref="EVAL-SRC-1", reason="wrong site")
+		res.reload()
+		assert (res.source, res.channel, res.ota_ref) == ("OTA", site, "EVAL-SRC-1"), (
+			res.source, res.channel, res.ota_ref)
+		assert res.amount_after_tax == price, (res.amount_after_tax, price)
+		assert flt(res.commission_amount) == round(flt(res.amount_before_tax) * 0.12, 2), res.commission_amount
+		change_booking_source(res.name, booked_via="")
+		res.reload()
+		assert (res.source, res.channel, res.ota_ref) == ("Manual", None, None), (
+			res.source, res.channel, res.ota_ref)
+		assert not flt(res.commission_amount) and res.amount_after_tax == price, (
+			res.commission_amount, res.amount_after_tax)
+		assert frappe.db.exists("Agent Action Log", {
+			"reference_name": res.name, "action_type": "change_booking_source"})
+		frappe.db.set_value("Reservation", res.name, "status", "Checked In")
+		try:
+			change_booking_source(res.name, booked_via=site)
+			raise AssertionError("the source of a checked-in booking was changed")
+		except frappe.ValidationError as e:
+			assert "before check-in" in str(e), e
+	finally:
+		frappe.db.set_value("Room Type", RT, "base_price", base)
+		frappe.db.set_value("Reservation", res.name, "status", "Confirmed")
+		agent.delete(ignore_permissions=True)
 
 
 @check("a guest change removes the people the old guest listed in online check-in, not the desk's own")
@@ -14178,20 +14681,20 @@ def t_mcp_hurdle_rates():
 				frappe.delete_doc("Hurdle Rate", hname, force=True, ignore_permissions=True)
 
 
-@check("MCP holiday packages: list and update rates/nights by name or ID")
+@check("MCP holiday packages: create, duplicate guard, list and update rates/nights")
 def t_mcp_holiday_packages():
 	from kamra.mcp_tools import BY_NAME, IDEMPOTENT, call_tool
 
 	list_spec = BY_NAME["list_holiday_packages"]
+	create_spec = BY_NAME["create_holiday_package"]
 	upd_spec = BY_NAME["update_holiday_package"]
-	assert not list_spec.mutating and upd_spec.mutating
+	assert not list_spec.mutating and create_spec.mutating and upd_spec.mutating
 	assert "update_holiday_package" in IDEMPOTENT
+	assert "create_holiday_package" not in IDEMPOTENT
 
-	pkg_name = None
+	created_names: list[str] = []
 	try:
-		pkg = frappe.get_doc({
-			"doctype": "Holiday Package",
-			"property": P,
+		created = call_tool(create_spec, {
 			"package_name": "Eval Revellion 2036",
 			"room_type": RT,
 			"start_date": "2036-12-30",
@@ -14199,15 +14702,55 @@ def t_mcp_holiday_packages():
 			"package_nights": 3,
 			"price_2_pax": 2000,
 			"price_3_pax": 2600,
-			"disabled": 0,
-		}).insert(ignore_permissions=True)
-		pkg_name = pkg.name
+			"reason": "eval package create",
+		}, P)
+		assert created["created"] and created["package"], created
+		pkg_name = created["package"]
+		created_names.append(pkg_name)
+
+		# Same name with different dates returns conflict unless allow_duplicate_name=True
+		conflict = call_tool(create_spec, {
+			"package_name": "Eval Revellion 2036",
+			"room_type": RT,
+			"start_date": "2037-01-10",
+			"end_date": "2037-01-12",
+			"price_2_pax": 2100,
+		}, P)
+		assert not conflict["created"] and conflict["conflict"], conflict
+		assert conflict["conflict_type"] == "duplicate_package_name", conflict
+
+		created_dup = call_tool(create_spec, {
+			"package_name": "Eval Revellion 2036",
+			"room_type": RT,
+			"start_date": "2037-01-10",
+			"end_date": "2037-01-12",
+			"price_2_pax": 2100,
+			"allow_duplicate_name": True,
+		}, P)
+		assert created_dup["created"] and created_dup["package"] != pkg_name, created_dup
+		created_names.append(created_dup["package"])
+
+		# Exact duplicate is refused even with allow_duplicate_name=True
+		_refused(call_tool, create_spec, {
+			"package_name": "Eval Revellion 2036",
+			"room_type": RT,
+			"start_date": "2036-12-30",
+			"end_date": "2037-01-01",
+			"price_2_pax": 2000,
+			"allow_duplicate_name": True,
+		}, P)
+		_refused(call_tool, create_spec, {
+			"package_name": "Eval Invalid Price",
+			"start_date": "2037-02-01",
+			"end_date": "2037-02-03",
+			"price_2_pax": 0,
+		}, P)
 
 		listed = call_tool(list_spec, {}, P)
 		assert any(p["name"] == pkg_name for p in listed["packages"]), listed
 
 		res = call_tool(upd_spec, {
-			"package": "Eval Reveillon 2036",
+			"package": pkg_name,
 			"price_2_pax": 2400,
 			"price_3_pax": 3100,
 			"reason": "eval package rate update",
@@ -14217,9 +14760,43 @@ def t_mcp_holiday_packages():
 
 		_refused(call_tool, upd_spec, {"package": pkg_name}, P)
 		_refused(call_tool, upd_spec, {"package": pkg_name, "price_2_pax": -5}, P)
+
+		# Manager override for a shorter stay inside a closed holiday package
+		from kamra import api as kamra_api
+		short_q = kamra_api.get_quote(P, RT, "2036-12-30", "2037-01-01", adults=2)
+		assert short_q.get("holiday_package_rule") and short_q["holiday_package_rule"]["requires_override"], short_q
+		_refused(kamra_api.create_booking, P, RT, "2036-12-30", "2037-01-01", "Eval Short Blocked", adults=2)
+		_refused(kamra_api.create_booking, P, RT, "2036-12-30", "2037-01-01", "Eval Short No Rate", adults=2, override_package=1)
+		_refused(kamra_api.create_booking, P, RT, "2036-12-30", "2037-01-01", "Eval Short No Reason",
+		         adults=2, agreed_rate=300, override_package=1, contains="reason")
+		_refused(kamra_api.create_booking, P, RT, "2036-12-30", "2037-01-01", "Eval Short Rate Only",
+		         adults=2, agreed_rate=300)
+		with _as_user("frontdesk@kamra.local"):
+			_refused(kamra_api.create_booking, P, RT, "2036-12-30", "2037-01-01", "Eval Short Front Desk",
+			         adults=2, agreed_rate=300, override_package=1, package_override_reason="x",
+			         exc=frappe.PermissionError)
+		ov_res = kamra_api.create_booking(
+			P, RT, "2036-12-30", "2037-01-01", "Eval Short Manager Override",
+			adults=2, agreed_rate=300, override_package=1,
+			package_override_reason="Last-minute cancellation slot",
+		)
+		ov_name = ov_res.get("reservation")
+		try:
+			assert ov_name and float(ov_res.get("amount_after_tax") or 0) > 0, ov_res
+			ov_doc = frappe.get_doc("Reservation", ov_name)
+			assert float(ov_doc.agreed_rate or 0) == 300.0
+			assert ov_doc.package_override
+			# the exception is stored: a later save (check-in, room move) still passes
+			ov_doc.add_comment("Comment", "eval re-save")
+			ov_doc.save(ignore_permissions=True)
+			assert frappe.db.exists("Agent Action Log", {"action_type": "package_override", "reference_name": ov_name})
+		finally:
+			if ov_name and frappe.db.exists("Reservation", ov_name):
+				frappe.delete_doc("Reservation", ov_name, force=True, ignore_permissions=True)
 	finally:
-		if pkg_name and frappe.db.exists("Holiday Package", pkg_name):
-			frappe.delete_doc("Holiday Package", pkg_name, force=True, ignore_permissions=True)
+		for name in created_names:
+			if name and frappe.db.exists("Holiday Package", name):
+				frappe.delete_doc("Holiday Package", name, force=True, ignore_permissions=True)
 
 
 # --- desk extras: house accounts and loyalty points (#535) ---
@@ -14365,6 +14942,110 @@ def t_void_payment():
 	_refused(api.void_folio_payment, folio, old, "late", contains="Night audit")
 
 
+@check("billing: a room's money moves to the group bill with its lines, so its bill can close")
+def t_move_payments():
+	from kamra import api, ledger
+
+	gb = frappe.get_doc({
+		"doctype": "Group Booking", "property": P, "group_name": "EVAL Movers",
+		"check_in_date": "2031-06-01", "check_out_date": "2031-06-02",
+		"status": "Confirmed"}).insert(ignore_permissions=True)
+	stays = []
+	for number, name, phone in (("EMV1", "Eval Mover", "+91 70000 00931"),
+	                            ("EMV2", "Eval Follower", "+91 70000 00932")):
+		room = frappe.get_doc({"doctype": "Room", "property": P, "room_number": number,
+		                       "room_type": RT}).insert(ignore_permissions=True).name
+		res = _res(_guest(name, phone), "2031-06-01", "2031-06-02", room)
+		res.group_booking = gb.name
+		res.status = "Checked In"
+		res.save(ignore_permissions=True)
+		stays.append(res)
+	gb.db_set("master_reservation", stays[0].name)
+	master = api.group_master_folio(gb.name)["folio"]
+	extra = api.split_folio(stays[1].name, "Extra")["folio"]
+	api.add_folio_charge(extra, "Misc", "Airport transfer", 1000)
+	owed = frappe.db.get_value("Folio", extra, "balance")
+	api.add_folio_payment(extra, "Cash", owed)
+	pay = frappe.db.get_value("Folio Payment", {"parent": extra})
+
+	out = api.transfer_folio_charges(
+		extra, [c.name for c in frappe.get_doc("Folio", extra).charges], master,
+		payment_rows=[pay])
+	assert (out["moved"], out["payments_moved"]) == (1, 1), out
+	a, b = frappe.get_doc("Folio", extra), frappe.get_doc("Folio", master)
+	assert not a.charges and not a.payments and a.balance == 0, a.as_dict()
+	assert [p.name for p in b.payments] == [pay] and b.balance == 0, b.as_dict()
+	off = {f["folio"] for f in ledger.folio_reconciliation(P, limit=1000)["folios"]}
+	assert not off & {extra, master}, off
+	api.close_folio(extra)
+	assert frappe.db.get_value("Folio", extra, "status") == "Closed"
+
+
+@check("a sign-in's second request takes the CSRF token the first one saved")
+def t_csrf_token_saved_by_another_request():
+	from unittest.mock import patch
+
+	import frappe.sessions
+
+	from kamra import api
+	sid = "eval-csrf-first-requests"
+	frappe.db.sql(
+		"insert into `tabSessions` (sid, user, lastupdate, sessiondata, status)"
+		" values (%s, 'Administrator', now(), %s, 'Active')",
+		(sid, '{"csrf_token": "eval-saved"}'))
+
+	def refused_until_it_has_one():
+		# the database refuses this request's save: the other one got in first
+		if not frappe.session.data.csrf_token:
+			raise frappe.QueryDeadlockError("Record has changed since last read")
+		return frappe.session.data.csrf_token
+
+	real = frappe.local.session
+	frappe.local.session = frappe._dict(user="Administrator", sid=sid, data=frappe._dict())
+	try:
+		# a real rollback would take the harness's own records with it
+		with patch.object(frappe.sessions, "get_csrf_token", refused_until_it_has_one), \
+				patch.object(frappe.db, "rollback", lambda *a, **k: None):
+			token = api.csrf_token()
+		assert token == "eval-saved", token
+	finally:
+		frappe.local.session = real
+		frappe.db.sql("delete from `tabSessions` where sid = %s", sid)
+
+
+@check("password sign-in turned off: no reset link is made and none signs anyone in")
+def t_password_login_off():
+	from unittest.mock import MagicMock
+
+	from kamra import sso
+
+	email = "nopass.eval@example.com"
+	frappe.get_doc({"doctype": "User", "email": email, "first_name": "Nopass",
+	                "send_welcome_email": 0, "roles": [{"role": "Front Desk"}]}).insert(ignore_permissions=True)
+	key = frappe.get_doc("User", email)._reset_password(send_email=False).split("key=")[1]
+	manager = getattr(frappe.local, "login_manager", None)
+	frappe.local.login_manager = MagicMock()
+	try:
+		frappe.db.set_single_value("System Settings", "disable_user_pass_login", 1)
+		frappe.clear_cache(doctype="System Settings")
+		for method, args in (
+				("reset_password", {"user": email}),
+				("update_password", {"new_password": "Vx9!quartz-Lantern-42", "key": key})):
+			path = f"frappe.core.doctype.user.user.{method}"
+			served = frappe.get_attr(frappe.override_whitelisted_method(path))
+			try:
+				served(**args)
+				raise AssertionError(f"{method} ran with password sign-in off")
+			except frappe.PermissionError:
+				frappe.clear_messages()
+		assert not frappe.local.login_manager.login_as.called, "a reset link signed someone in"
+		assert sso.options()["password_login"] is False
+	finally:
+		frappe.local.login_manager = manager
+		frappe.db.set_single_value("System Settings", "disable_user_pass_login", 0)
+		frappe.clear_cache(doctype="System Settings")
+
+
 def execute():
 	global RT, ROOM
 	# frappe.locale.get_locale_value crashes (UnboundLocalError) when no
@@ -14381,7 +15062,7 @@ def execute():
 	try:
 		RT, ROOM = setup()
 		for fn in (t1, t2, t3, t3b, t3c, t3d, t3f, t3g, t3h, t530, t_occupancy_lead_time, t3i, t3j, t4,
-		           t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16,
+		           t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, t_guest_merge_moves_everything,
 		           t17, t18, t19, t20, t21, t22, t23, t24, t_crs_search_currency, t_crs_trip_total, t_trip_advance_rounding, t25, t26, t27, t28,
 		           t29, t30, t31, t32, t_calendar_night_price, t_derived_room_early_bird, t33,
 		           t34, t35, t36, t37, t38, t_kitchen_paid_tickets,
@@ -14406,12 +15087,12 @@ def execute():
 		           t331, t332, t_banquet_bill, t333, t334, t335,
 		           t336, t_month_end_bill_terms, t_booking_links_open_the_booking, t225, t226, t227,
 		           t228, t229, t230, t340, t341, t342,
-		           t343, t344, t_checkout_three_decimals,
-		           t350, t351, t352, t353, t354, t355, t389, t356,
+		           t343, t344, t_checkout_three_decimals, t_levy_three_decimals, t_till_three_decimals, t_money_digits_in_messages,
+		           t350, t351, t352, t_hotel_phones, t353, t354, t355, t389, t356,
 		           t360, t361, t362, t363, t364, t365,
 		           t370, t371, t372, t373, t374, t375, t376,
 		           t217, t260, t261, t262, t263, t264,
-		           t380, t381, t382, t383, t384, t536, t385, t386, t387, t_united_states_pack, t_nicaragua_pack,
+		           t380, t381, t382, t383, t384, t536, t385, t386, t387, t_united_states_pack, t_nicaragua_pack, t_laos_pack,
 		           t_philippines_pack, t_vietnam_pack, t_voucher_levy_bill, t_house_account_535, t_loyalty_redeem_535,
 		           t_singapore_pack, t_concurrency_guards, t_safe_deposit_race, t_service_account_scope,
 		           t_app_pairing, t_ai_guest_booking, t_ar_settle_idempotent, t_ar_settle_race,
@@ -14419,12 +15100,13 @@ def execute():
 		           t_ar_reverse_payment, t_ar_agent_payment_confirm, t_ar_received_dispute_aging,
 		           t_cash_count, t_export_gl, t_gl_stamp, t_mcp_occupancy_on_books,
 		           t_mcp_correct, t_mcp_refund,
-		           t_ar_tax_withheld,
-		           t_capacity_roomless_stays, t_room_check_before_checkout,
+		           t_ar_tax_withheld, t_money_calculations_keep_the_decimals,
+		           t_capacity_roomless_stays, t_room_check_before_checkout, t_room_check_alerts, t_kitchen_order_alerts, t_push_subscription_limits,
 		           t_mcp_transfer, t_no_show_credit, t_desk_fee_options, t_pos_till_with_tax,
 		           t_pos_outlet_bank_transfer_qris,
 		           t_capacity_rooms_out_of_sale, t_night_prices_book, t_night_prices_total,
-		           t_night_prices_saved_stay, t_change_booking_guest,
+		           t_night_prices_saved_stay, t_change_booking_guest, t_update_guest_name,
+		           t_change_booking_source,
 		           t_blacklisted_number_books_typed_name,
 		           t_change_guest_online_companions,
 		           t_night_prices_refused, t_folio_no_close_in_house,
@@ -14439,8 +15121,9 @@ def execute():
 		           t_pos_refunds_whole_units, t_room_stay_competition,
 		           t_meal_plan_tax_inside, t_stock_backdate_limit,
 		           t_orders_export_formulas, t_walk_in_party, t_checkin_left_to_pay, t_group_bill_blocks_last_checkout, t_ota_prepaid_company_account, t_moved_price_survives_extension,
-		           t_no_discount_charge, t_ota_total_follows_dates, t_multi_room_booking, t_company_room_levy, t_guest_bill_buyer, t_mcp_set_room_rate_upsert,
-		           t_mcp_hurdle_rates, t_mcp_holiday_packages, t_payment_link_amount, t_void_payment):
+		           t_no_discount_charge, t_ota_total_follows_dates, t_multi_room_booking, t_company_room_levy, t_recreation_visit_tax, t_recreation_walk_in_tax, t_guest_bill_buyer, t_mcp_set_room_rate_upsert,
+		           t_mcp_hurdle_rates, t_mcp_holiday_packages, t_payment_link_amount, t_void_payment,
+		           t_move_payments, t_csrf_token_saved_by_another_request, t_password_login_off):
 			fn()
 	finally:
 		frappe.flags.kamra_checkin_steps_off = False
