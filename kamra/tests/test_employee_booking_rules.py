@@ -385,96 +385,28 @@ class EmployeeBookingRulesTests(unittest.TestCase):
 		self.assertEqual(rules_with_season["minimum_nights"], 2)
 		self.assertEqual(rules_with_season["season"], "High Season")
 
-	def test_multi_room_booking_creates_n_rooms_with_per_room_occupancy(self):
-		calls = []
+	def test_assistant_forwards_multi_room_args_to_mcp_api_without_local_math(self):
+		captured = {}
 		orig_resolve = self.assistant._resolve
-		orig_get_value = self.frappe.db.get_value
 		try:
-			def _fake_get_value(doctype, name, fields=None, as_dict=False):
-				if doctype == "Room Type":
-					return _AttrDict(adults_capacity=4, children_capacity=2, max_extra_beds=1, max_total_occupants=5)
-				return None
-
 			def _fake_create(**kw):
-				calls.append(dict(kw))
-				idx = len(calls)
+				captured.update(kw)
 				return {
-					"reservation": f"RES-2026-000{idx}",
-					"guest": "GUEST-TATIANA",
-					"room": f"10{idx}",
-					"amount_after_tax": 250.0,
+					"multi_room": True,
+					"rooms_booked": 2,
+					"adults_per_room": [3, 2],
+					"total_guests": 5,
+					"total_amount": 500.0,
 					"currency": "BRL",
-					"status": "Confirmed",
+					"reservations": [
+						{"reservation": "RES-1", "room": "101", "adults": 3},
+						{"reservation": "RES-2", "room": "102", "adults": 2},
+					],
 				}
 
-			self.frappe.db.get_value = _fake_get_value
 			self.assistant._resolve = lambda fn_name: _fake_create
 
-			# 4 suítes casal with per-room adults=2
 			res = self.assistant._run_tool(
-				"create_booking",
-				{
-					"room_type": "std",
-					"check_in_date": "2026-12-26",
-					"check_out_date": "2026-12-27",
-					"guest_name": "Tatiana Braga",
-					"rooms": 4,
-					"adults": 2,
-				},
-				"Test Hotel",
-			)
-			self.assertTrue(res["multi_room"])
-			self.assertEqual(res["rooms_booked"], 4)
-			self.assertEqual(res["adults_per_room"], 2)
-			self.assertEqual(res["total_guests"], 8)
-			self.assertEqual(res["total_amount"], 1000.0)
-			self.assertEqual(len(calls), 4)
-			self.assertTrue(all(c["adults"] == 2 for c in calls))
-			self.assertTrue(all("rooms" not in c for c in calls))
-			keys = [c.get("idempotency_key") for c in calls[1:]]
-			self.assertEqual(len(set(keys)), 3)
-			self.assertTrue(all(c.get("guest") == "GUEST-TATIANA" for c in calls[1:]))
-		finally:
-			self.assistant._resolve = orig_resolve
-			self.frappe.db.get_value = orig_get_value
-
-	def test_multi_room_auto_splits_total_adults_exceeding_unit_capacity(self):
-		calls = []
-		orig_resolve = self.assistant._resolve
-		orig_get_value = self.frappe.db.get_value
-		try:
-			def _fake_get_value(doctype, name, fields=None, as_dict=False):
-				if doctype == "Room Type":
-					return _AttrDict(adults_capacity=4, children_capacity=2, max_extra_beds=1, max_total_occupants=5)
-				return None
-
-			def _fake_create(**kw):
-				calls.append(dict(kw))
-				return {"reservation": f"RES-{len(calls)}", "amount_after_tax": 250.0, "currency": "BRL"}
-
-			self.frappe.db.get_value = _fake_get_value
-			self.assistant._resolve = lambda fn_name: _fake_create
-
-			# Even if LLM mistakenly passes combined adults=8 with rooms=4, split into 2 per room
-			res_even = self.assistant._run_tool(
-				"create_booking",
-				{
-					"room_type": "std",
-					"check_in_date": "2026-12-26",
-					"check_out_date": "2026-12-27",
-					"guest_name": "Tatiana Braga",
-					"rooms": 4,
-					"adults": 8,
-				},
-				"Test Hotel",
-			)
-			self.assertEqual([c["adults"] for c in calls], [2, 2, 2, 2])
-			self.assertEqual(res_even["total_guests"], 8)
-			self.assertTrue(all("over_capacity_reason" not in c for c in calls))
-
-			# Uneven split: rooms=2, adults=5 -> [3, 2]
-			calls.clear()
-			res_uneven = self.assistant._run_tool(
 				"create_booking",
 				{
 					"room_type": "std",
@@ -482,15 +414,72 @@ class EmployeeBookingRulesTests(unittest.TestCase):
 					"check_out_date": "2026-12-27",
 					"guest_name": "Grupo Cinco",
 					"rooms": 2,
-					"adults": 5,
+					"total_adults": 5,
 				},
 				"Test Hotel",
 			)
-			self.assertEqual([c["adults"] for c in calls], [3, 2])
-			self.assertEqual(res_uneven["adults_per_room"], [3, 2])
-			self.assertEqual(res_uneven["total_guests"], 5)
+			# Assistant forwards raw values straight to MCP/API without splitting locally
+			self.assertEqual(captured["rooms"], 2)
+			self.assertEqual(captured["total_adults"], 5)
+			self.assertNotIn("adults", captured)
+			self.assertTrue(res["multi_room"])
+			self.assertEqual(res["rooms_booked"], 2)
+			self.assertEqual(res["adults_per_room"], [3, 2])
 		finally:
 			self.assistant._resolve = orig_resolve
+
+	def test_mcp_resolve_multi_room_occupancy_and_tool_schemas(self):
+		import ast
+		from pathlib import Path
+
+		# Verify MCP tool definitions declare rooms, total_adults, total_children on quote & create_booking
+		mcp_src = (Path(__file__).resolve().parents[1] / "mcp_tools.py").read_text()
+		for tool_name in ('"quote"', '"create_booking"'):
+			idx = mcp_src.index(tool_name)
+			snippet = mcp_src[idx:idx + 1800]
+			for param in ('"rooms"', '"total_adults"', '"total_children"'):
+				self.assertIn(param, snippet, f"{param} missing from MCP tool {tool_name}")
+
+		# Extract and test pure deterministic helpers from kamra/api.py
+		api_src = (Path(__file__).resolve().parents[1] / "api.py").read_text()
+		tree = ast.parse(api_src)
+		target_funcs = [
+			n for n in tree.body
+			if isinstance(n, ast.FunctionDef) and n.name in ("_split_even", "resolve_multi_room_occupancy")
+		]
+		self.assertEqual(len(target_funcs), 2)
+		mod_ast = ast.Module(body=target_funcs, type_ignores=[])
+		ns = {"frappe": self.frappe, "cint": lambda v: int(v or 0)}
+		orig_get_value = self.frappe.db.get_value
+		try:
+			self.frappe.db.get_value = lambda doctype, name, fields=None, as_dict=False: _AttrDict(
+				adults_capacity=4, children_capacity=2, max_extra_beds=1, max_total_occupants=5
+			)
+			exec(compile(mod_ast, "kamra/api.py", "exec"), ns)
+			resolve = ns["resolve_multi_room_occupancy"]
+
+			# 4 suítes casal with no guest count -> MCP applies default 2/room, group_cap=16
+			p1 = resolve("Test Hotel", "std", rooms=4)
+			self.assertEqual(p1["per_room_adults"], [2, 2, 2, 2])
+			self.assertEqual(p1["total_guests"], 8)
+			self.assertEqual(p1["group_adults_capacity"], 16)
+			self.assertTrue(p1["assumed_default_occupancy"])
+
+			# 2 rooms, total_adults=5 -> MCP splits deterministically to [3, 2]
+			p2 = resolve("Test Hotel", "std", rooms=2, total_adults=5)
+			self.assertEqual(p2["per_room_adults"], [3, 2])
+			self.assertEqual(p2["total_guests"], 5)
+			self.assertFalse(p2["assumed_default_occupancy"])
+
+			# Defensive fallback: combined adults=8 with rooms=4 exceeds unit_cap=4 -> [2, 2, 2, 2]
+			p3 = resolve("Test Hotel", "std", rooms=4, adults=8)
+			self.assertEqual(p3["per_room_adults"], [2, 2, 2, 2])
+			self.assertEqual(p3["total_guests"], 8)
+
+			# Fewer adults than rooms fails deterministically
+			with self.assertRaises(self.frappe.ValidationError):
+				resolve("Test Hotel", "std", rooms=2, total_adults=1)
+		finally:
 			self.frappe.db.get_value = orig_get_value
 
 	def test_irca_staff_single_room_extra_bed_auto_populates_over_capacity_reason(self):

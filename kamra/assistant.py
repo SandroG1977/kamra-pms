@@ -93,24 +93,21 @@ Core Rules:
 
 SYSTEM_RESERVAS = """
 Reservations & Quoting Rules:
-- Always call `quote` with the requested dates and exact per-room adult/child occupancy before quoting prices. Never quote prices using base_price from `booking_options` or `availability` (which only reflect base occupancy for 2 persons without extra guests or taxes).
+- ZERO MATH IN THE LLM: NEVER sum, multiply, or divide guests, room capacities, or prices yourself.
+  Pass the raw values stated by the user (`rooms`, `total_adults`/`total_children`, or per-room `adults`/`children`) directly to `quote` / `create_booking`. The PMS MCP computes capacity (`rooms × unit_capacity`), per-room guest distribution, defaults, availability, and totals deterministically in Python. Always report ONLY the exact numbers returned by the tool.
+- Always call `quote` before quoting prices. Never quote prices using base_price from `booking_options` or `availability`.
 - Always quote the total payable price (`amount_after_tax` or `totals.total`), presenting it directly as the final price (e.g. "{currency_label}280, taxes included"). Do not unbundle pre-tax base rates unless specifically requested.
-- Multi-Room Bookings & Per-Room Occupancy Math:
-  * `adults` and `children` in `quote` and `create_booking` are ALWAYS PER ROOM, NEVER the combined total across multiple rooms.
-  * When staff request N rooms (e.g., "4 suítes casal", "3 quartos triplos", "2 suites"):
-    - NEVER pass the summed total guests (e.g., 8 adults) into a single room or compare N rooms' guests against 1 room's capacity. Total capacity is N × unit room capacity.
-    - If exact guest count is omitted, assume sensible per-room defaults: 2 adults/room for casal/double/standard/suite, 1 adult/room for single/individual, 3 adults/room for triplo/triple, 4 adults/room for quádruplo/quadruple.
-    - If total guests and N rooms are both given (e.g., "2 quartos para 5 pessoas"), distribute guests across the N rooms (e.g., 3 adults + 2 adults) so each room stays within unit capacity.
-    - For N identical rooms, call `create_booking` once with `rooms=N` and the per-room `adults`/`children` (e.g., 4 suítes casal → `rooms=4, adults=2`). For rooms with different occupancies/types, call `create_booking` once per group in the same turn.
+- Multi-Room Requests:
+  * Pass `rooms=N` directly (e.g., "4 suítes casal" → `rooms=4`; if total guests are given, pass `total_adults=5` raw without dividing; if exact guest count is omitted, omit `adults` and `total_adults` so the MCP applies its deterministic default).
 - Staff / Owner Fast-Booking Mode (No Bureaucracy):
   * When an authorized staff member / owner explicitly orders a booking (e.g., "fazer reserva...", "criar reserva...") and provides guest name (even first name only) and dates, execute `create_booking` directly without stopping to ask for phone number, surname, children, confirmation of the total, or formal "justificativas".
-  * State any assumed default briefly in the confirmation so the owner can adjust if needed (e.g., "padrão 2 pessoas/suíte — se for diferente, me avisa que ajusto").
+  * When the tool response sets `assumed_default_occupancy: true`, state the assumed default briefly in the confirmation so the owner can adjust if needed (e.g., "padrão 2 pessoas/suíte — se for diferente, me avisa que ajusto").
   * Exception — Closed Holiday Packages (Employee Agent): If `create_booking` returns `conflict_type: "closed_holiday_package"`, DO NOT retry or invent a price. Clearly inform the staff member about the active closed package (name, duration in nights, and dates), ask whether they really want to book those exact dates outside the closed package, and ask what nightly rate (`agreed_rate`) should be charged. Once staff explicitly confirm and provide the nightly rate, call `create_booking` with `agreed_rate` and `override_package=true`.
 - Children & Infant Policy:
   * Children aged 5 and under stay free (infants, zero extra charge).
   * Children aged 6 to 11 pay the child supplement ({currency_label}80/night).
   * Children 12 and older pay the adult supplement ({currency_label}80/night).
-  * When calling `quote`, count ONLY billable children (aged 6 to 11) in the `children` argument; do not count free infants (age <= 5) as billable children. For example, for 2 adults and 2 children aged 2 and 7: call `quote` with `adults: 2, children: 1` (Total: {currency_label}280, taxes included).
+  * When calling `quote`, count ONLY billable children (aged 6 to 11) in the `children` argument; do not count free infants (age <= 5) as billable children.
   * For guest-facing quotes where children are mentioned without ages, explain the policy and ask for their ages to quote accurately.
 - Once a stay is quoted and staff say book it / create it / go ahead, call `create_booking`. Do not quote again unless dates, room type, rate or guests changed.
 - Rate Plans: NEVER pass `rate_plan` (any channel, OTA, or promotional rate plan) to `quote` or `create_booking` unless staff explicitly name a specific rate plan to apply. Standard direct bookings must omit `rate_plan`."""
@@ -476,12 +473,16 @@ TOOLS = {
 		{"start_date": {"type": "string"}, "days": {"type": "integer"}}, True, False),
 	"quote": (
 		"get_quote",
-		"Price a stay for ONE room (room type, dates, per-room occupancy, optional meal plan / rate "
-		"plan / voucher). `adults` and `children` are ALWAYS per room, never summed across multiple rooms. "
-		"Room type, meal plan and rate plan take the id, code or exact name; an unknown or ambiguous one "
-		"is refused with the valid options - pick from those, never guess.",
+		"Price a stay (single or multi-room). Pass raw user values (`rooms`, `total_adults`/`total_children`, "
+		"or per-room `adults`/`children`): the MCP computes capacity (rooms × unit_capacity), guest distribution, "
+		"defaults, and totals deterministically — never calculate in the LLM. Room type, meal plan and rate plan "
+		"take the id, code or exact name; an unknown or ambiguous one is refused with the valid options.",
 		{"room_type": ROOM_TYPE_PARAM, "check_in_date": {"type": "string"},
-		 "check_out_date": {"type": "string"}, "adults": {"type": "integer"},
+		 "check_out_date": {"type": "string"},
+		 "rooms": {"type": "integer", "description": "Number of identical rooms requested (default 1, max 20). The MCP computes group capacity and totals."},
+		 "total_adults": {"type": "integer", "description": "Total adults across ALL rooms (optional). Pass raw; the MCP splits evenly across rooms."},
+		 "total_children": {"type": "integer", "description": "Total billable children across ALL rooms (optional). Pass raw; the MCP splits evenly across rooms."},
+		 "adults": {"type": "integer", "description": "Adults per room when specified per room (optional; defaults deterministically inside MCP when omitted)."},
 		 "children": {"type": "integer"}, "meal_plan": MEAL_PLAN_PARAM,
 		 "rate_plan": RATE_PLAN_PARAM,
 		 "voucher_code": {"type": "string"}, **DAY_USE_PARAMS}, True, False),
@@ -491,20 +492,22 @@ TOOLS = {
 		{}, True, False),
 	"create_booking": (
 		"create_booking",
-		"Book one or more rooms directly. Room type / meal plan take the id, code or exact name. "
+		"Book one or more rooms directly. Pass raw user values (`rooms`, `total_adults`/`total_children`, "
+		"or per-room `adults`/`children`): the MCP computes capacity (rooms × unit_capacity), guest distribution, "
+		"defaults, availability check, and totals deterministically — never calculate in the LLM. "
+		"Room type / meal plan take the id, code or exact name. "
 		"Do NOT pass `rate_plan` for direct staff bookings unless explicitly requested. "
-		"`adults` and `children` are ALWAYS PER ROOM (default adults=2 for casal/double when omitted). "
-		"For N identical rooms (e.g., 4 suítes casal), pass `rooms=N` with per-room occupancy "
-		"(e.g., `rooms=4, adults=2`, NEVER `adults=8` in 1 room). "
 		"For direct staff/owner booking orders with guest name and dates, execute immediately without asking for phone, surname, or formal justifications. "
 		"If the dates overlap a closed Holiday Package without covering the full package nights, "
 		"confirm with staff and pass `agreed_rate` (nightly rate) + `override_package=true` once staff provide the nightly rate.",
 		{"room_type": ROOM_TYPE_PARAM, "check_in_date": {"type": "string"},
 		 "check_out_date": {"type": "string"}, "guest_name": {"type": "string"},
 		 "phone": {"type": "string"},
-		 "rooms": {"type": "integer", "description": "Number of identical rooms to book (default 1, max 20). adults and children are ALWAYS per room (e.g. 4 suites casal -> rooms=4, adults=2)."},
-		 "adults": {"type": "integer", "description": "Adults PER ROOM (default 2 for casal/double; NEVER sum across multiple rooms)."},
-		 "children": {"type": "integer", "description": "Billable children (age 6-11) PER ROOM."},
+		 "rooms": {"type": "integer", "description": "Number of identical rooms to book (default 1, max 20). Pass raw; the MCP orchestrates all rooms and totals."},
+		 "total_adults": {"type": "integer", "description": "Total adults across ALL rooms (optional). Pass raw; the MCP splits evenly across rooms."},
+		 "total_children": {"type": "integer", "description": "Total billable children across ALL rooms (optional). Pass raw; the MCP splits evenly across rooms."},
+		 "adults": {"type": "integer", "description": "Adults per room when specified per room (optional; defaults deterministically inside MCP when omitted)."},
+		 "children": {"type": "integer", "description": "Billable children (age 6-11) per room."},
 		 "meal_plan": MEAL_PLAN_PARAM,
 		 "rate_plan": RATE_PLAN_PARAM,
 		 "agreed_rate": {"type": "number", "description": "Optional nightly rate explicitly agreed by staff (overrides card/package pricing)."},
@@ -1523,12 +1526,6 @@ def _room_type_capacity(property: str, room_type: str | None) -> dict | None:
 		return None
 
 
-def _distribute_guests(total: int, rooms_count: int) -> list[int]:
-	"""Distribute a total guest count across N rooms as evenly as possible."""
-	base, rem = divmod(max(0, int(total)), rooms_count)
-	return [base + (1 if i < rem else 0) for i in range(rooms_count)]
-
-
 def _maybe_staff_over_capacity_reason(cap: dict | None, adults: int, children: int, existing_reason: str | None) -> str | None:
 	"""For authorized staff calls via IRC-A Employee Agent, auto-record staff
 	authorization when single-room occupancy exceeds standard beds but stays
@@ -1578,33 +1575,13 @@ def _run_tool(name: str, args: dict, property: str):
 			frappe.logger("assistant").info(
 				"stripped_rate_plan_for_irca property=%s tool=%s", property, name
 			)
-	rooms_count = 1
-	per_room_adults: list[int] | None = None
-	per_room_children: list[int] | None = None
-	room_cap: dict | None = None
 	if name == "create_booking":
-		raw_rooms = clean.pop("rooms", None)
-		if raw_rooms not in (None, ""):
+		rooms_count = 1
+		if clean.get("rooms") not in (None, ""):
 			try:
-				rooms_count = max(1, min(20, int(raw_rooms)))
+				rooms_count = max(1, min(20, int(clean["rooms"])))
 			except (TypeError, ValueError):
 				rooms_count = 1
-		req_adults = max(1, int(clean.get("adults") or 2))
-		req_children = max(0, int(clean.get("children") or 0))
-		clean["adults"] = req_adults
-		if "children" in clean or req_children:
-			clean["children"] = req_children
-		room_cap = _room_type_capacity(property, clean.get("room_type"))
-		if rooms_count > 1:
-			cap_a = cint((room_cap or {}).get("adults_capacity"))
-			# Defensive guard: if the caller summed total guests across all N rooms
-			# (exceeding a single room's adults_capacity), split evenly per room.
-			if cap_a and req_adults > cap_a and req_adults >= rooms_count:
-				per_room_adults = _distribute_guests(req_adults, rooms_count)
-				per_room_children = _distribute_guests(req_children, rooms_count) if req_children else [0] * rooms_count
-			else:
-				per_room_adults = [req_adults] * rooms_count
-				per_room_children = [req_children] * rooms_count
 		if is_request_from_irca():
 			try:
 				agreed_val = float(clean.get("agreed_rate") or 0)
@@ -1622,9 +1599,13 @@ def _run_tool(name: str, args: dict, property: str):
 				)
 				if conflict:
 					return conflict
-			if rooms_count == 1:
+			if rooms_count == 1 and clean.get("adults") not in (None, ""):
+				room_cap = _room_type_capacity(property, clean.get("room_type"))
 				auto_reason = _maybe_staff_over_capacity_reason(
-					room_cap, req_adults, req_children, clean.get("over_capacity_reason")
+					room_cap,
+					int(clean.get("adults") or 2),
+					int(clean.get("children") or 0),
+					clean.get("over_capacity_reason"),
 				)
 				if auto_reason:
 					clean["over_capacity_reason"] = auto_reason
@@ -1632,8 +1613,7 @@ def _run_tool(name: str, args: dict, property: str):
 		# switches the duplicate guard off, so the chat never passes one. The
 		# same booking twice in ONE turn is deliberate ("book two rooms"); in a
 		# later turn it is a retry, and the duplicate guard returns the first.
-		# Asked for N identical rooms, it books only while fewer than N
-		# matching stays were made recently (earlier turns count too).
+		# Multi-room orchestration and math live strictly in kamra.api.create_booking.
 		import uuid
 		if rooms_count == 1:
 			sig = frappe.as_json(sorted(clean.items()))
@@ -1650,66 +1630,7 @@ def _run_tool(name: str, args: dict, property: str):
 	# booking duplicate guard read; create_booking stamps source AI Agent
 	prev, frappe.flags.kamra_agent_call = frappe.flags.kamra_agent_call, "Chat"
 	try:
-		if name == "create_booking" and rooms_count > 1:
-			# Check room availability upfront so we don't partially book rooms
-			try:
-				from kamra import api as _kamra_api
-				from kamra.booking_refs import resolve_room_type
-				avail_fn = getattr(_kamra_api, "available_rooms", None)
-				if callable(avail_fn) and clean.get("room_type") and clean.get("check_in_date") and clean.get("check_out_date"):
-					resolved_rt = resolve_room_type(property, clean["room_type"])
-					free_rooms = avail_fn(property, resolved_rt, clean["check_in_date"], clean["check_out_date"])
-					if isinstance(free_rooms, list) and len(free_rooms) < rooms_count:
-						frappe.throw(
-							f"Only {len(free_rooms)} room(s) available for '{clean['room_type']}' "
-							f"from {clean['check_in_date']} to {clean['check_out_date']}, "
-							f"but {rooms_count} room(s) were requested."
-						)
-			except frappe.ValidationError:
-				raise
-			except Exception:
-				pass
-
-			created_list = []
-			first_guest = None
-			for idx in range(rooms_count):
-				item_clean = dict(clean)
-				item_adults = per_room_adults[idx] if per_room_adults else int(clean.get("adults") or 2)
-				item_children = per_room_children[idx] if per_room_children else int(clean.get("children") or 0)
-				item_clean["adults"] = item_adults
-				if item_children or "children" in item_clean:
-					item_clean["children"] = item_children
-				if is_request_from_irca():
-					auto_reason = _maybe_staff_over_capacity_reason(
-						room_cap, item_adults, item_children, item_clean.get("over_capacity_reason")
-					)
-					if auto_reason:
-						item_clean["over_capacity_reason"] = auto_reason
-				if idx > 0:
-					item_clean["idempotency_key"] = f"chat-{uuid.uuid4().hex}"
-					if first_guest:
-						item_clean["guest"] = first_guest
-				booking_res = fn(**item_clean)
-				if idx == 0 and isinstance(booking_res, dict) and booking_res.get("guest"):
-					first_guest = booking_res["guest"]
-				created_list.append(booking_res)
-
-			total_amt = round(
-				sum(float(b.get("amount_after_tax") or 0) for b in created_list if isinstance(b, dict)),
-				2,
-			)
-			distinct_adults = sorted(set(per_room_adults or [int(clean.get("adults") or 2)]))
-			result = {
-				"multi_room": True,
-				"rooms_booked": len(created_list),
-				"adults_per_room": distinct_adults[0] if len(distinct_adults) == 1 else per_room_adults,
-				"total_guests": sum(per_room_adults or []) + sum(per_room_children or []),
-				"total_amount": total_amt,
-				"currency": (created_list[0].get("currency") if created_list and isinstance(created_list[0], dict) else None),
-				"reservations": created_list,
-			}
-		else:
-			result = fn(**clean)
+		result = fn(**clean)
 	finally:
 		frappe.flags.kamra_agent_call = prev
 	if mutating and not is_replay(result):

@@ -9192,10 +9192,99 @@ def _booking_property_policy(property: str) -> dict:
 	return prop
 
 
+def _split_even(total: int, n: int) -> list[int]:
+	"""Deterministically distribute an integer count across N rooms as evenly as possible."""
+	base, rem = divmod(max(0, int(total)), max(1, int(n)))
+	return [base + (1 if i < rem else 0) for i in range(max(1, int(n)))]
+
+
+def resolve_multi_room_occupancy(
+	property: str,
+	room_type: str,
+	rooms: int = 1,
+	adults: int | None = None,
+	children: int | None = None,
+	total_adults: int | None = None,
+	total_children: int | None = None,
+) -> dict:
+	"""Deterministic MCP/API occupancy resolver for single- and multi-room bookings.
+
+	All arithmetic (per-room distribution, group capacity = rooms × unit_capacity,
+	defaults) executes strictly in Python against MariaDB Room Type metadata —
+	never in the LLM.
+	"""
+	from kamra.booking_refs import resolve_room_type
+
+	resolved_rt = resolve_room_type(property, room_type) if room_type else room_type
+	cap = (
+		frappe.db.get_value(
+			"Room Type",
+			resolved_rt,
+			["adults_capacity", "children_capacity", "max_extra_beds", "max_total_occupants"],
+			as_dict=True,
+		)
+		if resolved_rt
+		else None
+	) or {}
+	unit_adults_cap = cint(cap.get("adults_capacity"))
+	rooms_count = max(1, min(20, int(rooms or 1)))
+	group_adults_cap = unit_adults_cap * rooms_count
+
+	has_total_adults = total_adults not in (None, "")
+	has_total_children = total_children not in (None, "")
+	has_adults = adults not in (None, "")
+
+	if has_total_adults:
+		ta = int(total_adults)
+		if ta < rooms_count:
+			frappe.throw(
+				f"At least 1 adult per room is required ({ta} adult(s) for {rooms_count} rooms)."
+			)
+		per_room_adults = _split_even(ta, rooms_count)
+		tc = int(total_children or 0) if has_total_children else int(children or 0)
+		per_room_children = _split_even(max(0, tc), rooms_count)
+		assumed_default = False
+	elif has_adults:
+		a = max(1, int(adults))
+		c = max(0, int(total_children if has_total_children else (children or 0)))
+		if rooms_count > 1 and unit_adults_cap > 0 and a > unit_adults_cap and a >= rooms_count:
+			per_room_adults = _split_even(a, rooms_count)
+			per_room_children = _split_even(c, rooms_count) if c else [0] * rooms_count
+		else:
+			per_room_adults = [a] * rooms_count
+			per_room_children = (
+				_split_even(c, rooms_count) if (has_total_children and rooms_count > 1) else [c] * rooms_count
+			)
+		assumed_default = False
+	else:
+		default_a = min(2, unit_adults_cap) if unit_adults_cap > 0 else 2
+		per_room_adults = [default_a] * rooms_count
+		c = max(0, int(total_children if has_total_children else (children or 0)))
+		per_room_children = (
+			_split_even(c, rooms_count) if (has_total_children and rooms_count > 1) else [c] * rooms_count
+		)
+		assumed_default = True
+
+	tot_a = sum(per_room_adults)
+	tot_c = sum(per_room_children)
+	return {
+		"rooms": rooms_count,
+		"room_type": resolved_rt,
+		"per_room_adults": per_room_adults,
+		"per_room_children": per_room_children,
+		"total_adults": tot_a,
+		"total_children": tot_c,
+		"total_guests": tot_a + tot_c,
+		"unit_adults_capacity": unit_adults_cap,
+		"group_adults_capacity": group_adults_cap,
+		"assumed_default_occupancy": assumed_default,
+	}
+
+
 @frappe.whitelist()
 @require_perm("Rate Plan", "quote")
 def get_quote(property: str, room_type: str, check_in_date: str,
-              check_out_date: str, adults: int = 2, children: int = 0,
+              check_out_date: str, adults: int | None = None, children: int = 0,
               meal_plan: str | None = None, rate_plan: str | None = None,
               voucher_code: str | None = None,
               over_capacity_charge: float = 0, pets: int = 0,
@@ -9204,7 +9293,10 @@ def get_quote(property: str, room_type: str, check_in_date: str,
               check_out_time: str | None = None,
               night_prices=None, levy_exempt: int = 0,
               agreed_rate: float | None = None,
-              override_package: int | bool = 0):
+              override_package: int | bool = 0,
+              rooms: int = 1,
+              total_adults: int | None = None,
+              total_children: int | None = None):
 	"""Price a stay. With a company and no rate plan, the company's
 	negotiated plan applies - the same plan create_booking stores.
 	check_in_time / check_out_time price an hourly or block day-use plan.
@@ -9245,8 +9337,69 @@ def get_quote(property: str, room_type: str, check_in_date: str,
 	typed = _check_night_prices(
 		property, room_type, check_in_date, check_out_date, night_prices,
 		voucher_code=voucher_code, rate_plan=rate_plan, company=company)
+	use_multi_helper = (
+		int(rooms or 1) > 1
+		or total_adults not in (None, "")
+		or total_children not in (None, "")
+	)
+	if use_multi_helper:
+		plan = resolve_multi_room_occupancy(
+			property,
+			room_type,
+			rooms=int(rooms or 1),
+			adults=adults,
+			children=children,
+			total_adults=total_adults,
+			total_children=total_children,
+		)
+		per_room_quotes = []
+		for a, c in zip(plan["per_room_adults"], plan["per_room_children"]):
+			per_room_quotes.append(
+				quote(property, room_type, check_in_date, check_out_date,
+				      int(a), int(c), meal_plan or None,
+				      rate_plan or None, voucher_code or None,
+				      over_capacity_charge=float(over_capacity_charge or 0),
+				      pets=int(pets or 0), company=company or None,
+				      check_in_time=check_in_time or None,
+				      check_out_time=check_out_time or None,
+				      night_prices=[{"date": d, "price": str(p)} for d, p in typed.items()],
+				      levy_exempt=bool(int(levy_exempt or 0)),
+				      agreed_rate=agreed_val if (agreed_val and agreed_val > 0) else None,
+				      override_package=override_pkg_flag)
+			)
+		cancellation = cancellation_outlook(property, room_type, check_in_date, check_out_date)
+		if plan["rooms"] == 1:
+			q = per_room_quotes[0]
+			if isinstance(q, dict):
+				q["assumed_default_occupancy"] = plan["assumed_default_occupancy"]
+				q["unit_adults_capacity"] = plan["unit_adults_capacity"]
+				q["cancellation"] = cancellation
+			return q
+		distinct_a = sorted(set(plan["per_room_adults"]))
+		total_after_tax = round(sum(flt(pq.get("amount_after_tax") or 0) for pq in per_room_quotes if isinstance(pq, dict)), 2)
+		total_tax = round(sum(flt(pq.get("tax_amount") or 0) for pq in per_room_quotes if isinstance(pq, dict)), 2)
+		total_sub = round(sum(flt(pq.get("subtotal") or 0) for pq in per_room_quotes if isinstance(pq, dict)), 2)
+		return {
+			"multi_room": True,
+			"rooms": plan["rooms"],
+			"room_type": plan["room_type"],
+			"adults_per_room": distinct_a[0] if len(distinct_a) == 1 else plan["per_room_adults"],
+			"total_adults": plan["total_adults"],
+			"total_children": plan["total_children"],
+			"total_guests": plan["total_guests"],
+			"unit_adults_capacity": plan["unit_adults_capacity"],
+			"group_adults_capacity": plan["group_adults_capacity"],
+			"assumed_default_occupancy": plan["assumed_default_occupancy"],
+			"subtotal": total_sub,
+			"tax_amount": total_tax,
+			"amount_after_tax": total_after_tax,
+			"currency": per_room_quotes[0].get("currency") if per_room_quotes and isinstance(per_room_quotes[0], dict) else None,
+			"per_room_quotes": per_room_quotes,
+			"cancellation": cancellation,
+		}
+	single_adults = 2 if adults is None else int(adults)
 	q = quote(property, room_type, check_in_date, check_out_date,
-	          int(adults), int(children), meal_plan or None,
+	          single_adults, int(children or 0), meal_plan or None,
 	          rate_plan or None, voucher_code or None,
 	          over_capacity_charge=float(over_capacity_charge or 0),
 	          pets=int(pets or 0), company=company or None,
@@ -9662,7 +9815,7 @@ def _day_use_slot_open(doc):
 @require_perm("Reservation", "handle_stays")
 def create_booking(property: str, room_type: str, check_in_date: str,
                    check_out_date: str, guest_name: str,
-                   phone: str | None = None, adults: int = 2,
+                   phone: str | None = None, adults: int | None = None,
                    children: int = 0, meal_plan: str | None = None,
                    rate_plan: str | None = None,
                    voucher_code: str | None = None,
@@ -9704,7 +9857,10 @@ def create_booking(property: str, room_type: str, check_in_date: str,
                    night_prices=None,
                    agreed_rate: float | None = None,
                    override_package: int | bool = 0,
-                   package_override_reason: str | None = None):
+                   package_override_reason: str | None = None,
+                   rooms: int = 1,
+                   total_adults: int | None = None,
+                   total_children: int | None = None):
 	"""One-call booking: attach to an existing guest profile when given,
 	else reuse a profile whose phone and full name both match (a
 	blacklisted phone always resolves to its profile) / create one.
@@ -9744,6 +9900,135 @@ def create_booking(property: str, room_type: str, check_in_date: str,
 	from kamra.kamra.doctype.reservation.reservation import lock_property_for_inventory
 	from kamra.reservation_state import find_by_idempotency, lock_sius_for_booking
 	assert_property_access(property)
+
+	# Deterministic multi-room orchestration and occupancy splitting inside MCP/API.
+	rooms_count = max(1, min(20, int(rooms or 1)))
+	if rooms_count > 1:
+		import uuid
+
+		plan = resolve_multi_room_occupancy(
+			property,
+			room_type,
+			rooms=rooms_count,
+			adults=adults,
+			children=children,
+			total_adults=total_adults,
+			total_children=total_children,
+		)
+		if not int(waitlist or 0):
+			free_rooms = available_rooms(
+				property,
+				plan["room_type"],
+				check_in_date,
+				check_out_date,
+				group_booking=group_booking,
+			)
+			if len(free_rooms) < rooms_count:
+				frappe.throw(
+					f"Only {len(free_rooms)} room(s) available for '{room_type}' "
+					f"from {check_in_date} to {check_out_date}, "
+					f"but {rooms_count} room(s) were requested."
+				)
+		created_list = []
+		first_guest = guest
+		base_key = (idempotency_key or "").strip() or None
+		for idx in range(rooms_count):
+			item_key = (
+				(f"{base_key}-{idx + 1}" if base_key else f"multi-{uuid.uuid4().hex}")
+				if idx > 0
+				else base_key
+			)
+			booking_res = create_booking(
+				property=property,
+				room_type=plan["room_type"],
+				check_in_date=check_in_date,
+				check_out_date=check_out_date,
+				guest_name=guest_name,
+				phone=phone,
+				adults=plan["per_room_adults"][idx],
+				children=plan["per_room_children"][idx],
+				meal_plan=meal_plan,
+				rate_plan=rate_plan,
+				voucher_code=voucher_code,
+				booking_type=booking_type,
+				company=company,
+				group_booking=group_booking,
+				source=source,
+				assign_room=assign_room,
+				travel_agent=travel_agent,
+				booked_by_name=booked_by_name,
+				booked_by_phone=booked_by_phone,
+				booker_relation=booker_relation,
+				contact_preference=contact_preference,
+				guest=first_guest,
+				waitlist=waitlist,
+				addons=addons,
+				guest_category=guest_category,
+				stay_details=stay_details,
+				instructions=instructions,
+				room=room if idx == 0 else None,
+				status=status,
+				idempotency_key=item_key,
+				hold_expires_on=hold_expires_on,
+				hold_hours=hold_hours,
+				over_capacity_reason=over_capacity_reason,
+				over_capacity_guests=over_capacity_guests,
+				over_capacity_charge=over_capacity_charge,
+				check_in_time=check_in_time,
+				check_out_time=check_out_time,
+				blacklist_override_reason=blacklist_override_reason,
+				pets=pets,
+				levy_exempt=levy_exempt,
+				credit_override_reason=credit_override_reason,
+				booked_via=booked_via,
+				ota_ref=ota_ref,
+				ota_total=ota_total,
+				ota_commission_pct=ota_commission_pct,
+				marketing_consent=marketing_consent,
+				market_segment=market_segment,
+				night_prices=night_prices,
+				agreed_rate=agreed_rate,
+				override_package=override_package,
+				package_override_reason=package_override_reason,
+				rooms=1,
+				total_adults=None,
+				total_children=None,
+			)
+			if idx == 0 and isinstance(booking_res, dict) and booking_res.get("guest"):
+				first_guest = booking_res["guest"]
+			created_list.append(booking_res)
+		distinct_a = sorted(set(plan["per_room_adults"]))
+		return {
+			"multi_room": True,
+			"rooms_booked": len(created_list),
+			"adults_per_room": distinct_a[0] if len(distinct_a) == 1 else plan["per_room_adults"],
+			"total_adults": plan["total_adults"],
+			"total_children": plan["total_children"],
+			"total_guests": plan["total_guests"],
+			"unit_adults_capacity": plan["unit_adults_capacity"],
+			"group_adults_capacity": plan["group_adults_capacity"],
+			"assumed_default_occupancy": plan["assumed_default_occupancy"],
+			"total_amount": round(
+				sum(float(b.get("amount_after_tax") or 0) for b in created_list if isinstance(b, dict)),
+				2,
+			),
+			"currency": created_list[0].get("currency") if created_list and isinstance(created_list[0], dict) else None,
+			"reservations": created_list,
+		}
+
+	if adults is None or total_adults not in (None, "") or total_children not in (None, ""):
+		single_plan = resolve_multi_room_occupancy(
+			property,
+			room_type,
+			rooms=1,
+			adults=adults,
+			children=children,
+			total_adults=total_adults,
+			total_children=total_children,
+		)
+		adults = single_plan["per_room_adults"][0]
+		children = single_plan["per_room_children"][0]
+
 	# Before the free-room read and the stay insert, so a second booking
 	# waits and then sees this one.
 	lock_property_for_inventory(property)

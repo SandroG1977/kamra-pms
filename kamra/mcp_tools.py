@@ -169,15 +169,22 @@ TOOLS: tuple[ToolSpec, ...] = (
 		"quote",
 		"api.get_quote",
 		"""Price a stay (deterministic: occupancy pricing, seasons, meal plan,
-		voucher, GST). Use before every booking. Room type, meal plan and rate
-		plan accept the id, code or exact name; an unknown or ambiguous value
-		is refused with the valid options. For a same-day stay on an hourly or
-		block rate plan, pass check_in_time / check_out_time (HH:MM).""",
+		voucher, GST). Use before every booking. Pass raw user values (rooms,
+		total_adults/total_children, or per-room adults/children): the MCP
+		computes capacity (rooms × unit_capacity), per-room guest distribution,
+		defaults, and totals deterministically — never calculate in the LLM.
+		Room type, meal plan and rate plan accept the id, code or exact name;
+		an unknown or ambiguous value is refused with the valid options. For a
+		same-day stay on an hourly or block rate plan, pass check_in_time /
+		check_out_time (HH:MM).""",
 		{
 			"room_type": ROOM_TYPE_PARAM,
 			"check_in_date": _p("string"),
 			"check_out_date": _p("string"),
-			"adults": _p("integer"),
+			"rooms": _p("integer", description="Number of identical rooms requested (default 1, max 20). The MCP computes group capacity and totals."),
+			"total_adults": _p("integer", description="Total adults across ALL rooms (optional). Pass raw; the MCP splits evenly across rooms."),
+			"total_children": _p("integer", description="Total billable children across ALL rooms (optional). Pass raw; the MCP splits evenly across rooms."),
+			"adults": _p("integer", description="Adults per room when specified per room (optional; defaults deterministically inside MCP when omitted)."),
 			"children": _p("integer"),
 			"meal_plan": MEAL_PLAN_PARAM,
 			"rate_plan": RATE_PLAN_PARAM,
@@ -200,21 +207,29 @@ TOOLS: tuple[ToolSpec, ...] = (
 	_t(
 		"create_booking",
 		"api.create_booking",
-		"""Create a reservation. Dedupes the guest by phone, auto-assigns a
-		free room, applies the voucher, prices via the engine. Room type,
-		meal plan and rate plan accept the id, code or exact name. Safe to
-		retry: a repeated call returns the existing booking (see
-		idempotency_key) - check idempotent_replay in the result. Same-day
-		dates are day-use; optional check_in_time / check_out_time (HH:MM)
-		set the slot and price an hourly or block rate plan.""",
+		"""Create one or more reservations. Dedupes the guest by phone,
+		auto-assigns free rooms, applies the voucher, and prices via the engine.
+		Pass raw user values (rooms, total_adults/total_children, or per-room
+		adults/children): the MCP computes capacity (rooms × unit_capacity),
+		per-room guest distribution, defaults, availability check, and totals
+		deterministically — never calculate in the LLM. Room type, meal plan and
+		rate plan accept the id, code or exact name. Safe to retry: a repeated
+		call returns the existing booking (see idempotency_key) - check
+		idempotent_replay in the result. Same-day dates are day-use; optional
+		check_in_time / check_out_time (HH:MM) set the slot and price an hourly
+		or block rate plan.""",
 		{
 			"guest_name": _p("string"),
 			"room_type": ROOM_TYPE_PARAM,
 			"check_in_date": _p("string"),
 			"check_out_date": _p("string"),
 			"phone": _p("string"),
-			"adults": _p("integer"),
+			"rooms": _p("integer", description="Number of identical rooms to book (default 1, max 20). Pass raw; the MCP orchestrates all rooms and totals."),
+			"total_adults": _p("integer", description="Total adults across ALL rooms (optional). Pass raw; the MCP splits evenly across rooms."),
+			"total_children": _p("integer", description="Total billable children across ALL rooms (optional). Pass raw; the MCP splits evenly across rooms."),
+			"adults": _p("integer", description="Adults per room when specified per room (optional; defaults deterministically inside MCP when omitted)."),
 			"children": _p("integer"),
+			"over_capacity_reason": _p("string", description="Optional audit note when a single room intentionally uses allowed extra beds."),
 			"meal_plan": MEAL_PLAN_PARAM,
 			"rate_plan": RATE_PLAN_PARAM,
 			"voucher_code": _p("string"),
