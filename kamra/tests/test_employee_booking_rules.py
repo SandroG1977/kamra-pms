@@ -385,6 +385,159 @@ class EmployeeBookingRulesTests(unittest.TestCase):
 		self.assertEqual(rules_with_season["minimum_nights"], 2)
 		self.assertEqual(rules_with_season["season"], "High Season")
 
+	def test_multi_room_booking_creates_n_rooms_with_per_room_occupancy(self):
+		calls = []
+		orig_resolve = self.assistant._resolve
+		orig_get_value = self.frappe.db.get_value
+		try:
+			def _fake_get_value(doctype, name, fields=None, as_dict=False):
+				if doctype == "Room Type":
+					return _AttrDict(adults_capacity=4, children_capacity=2, max_extra_beds=1, max_total_occupants=5)
+				return None
+
+			def _fake_create(**kw):
+				calls.append(dict(kw))
+				idx = len(calls)
+				return {
+					"reservation": f"RES-2026-000{idx}",
+					"guest": "GUEST-TATIANA",
+					"room": f"10{idx}",
+					"amount_after_tax": 250.0,
+					"currency": "BRL",
+					"status": "Confirmed",
+				}
+
+			self.frappe.db.get_value = _fake_get_value
+			self.assistant._resolve = lambda fn_name: _fake_create
+
+			# 4 suítes casal with per-room adults=2
+			res = self.assistant._run_tool(
+				"create_booking",
+				{
+					"room_type": "std",
+					"check_in_date": "2026-12-26",
+					"check_out_date": "2026-12-27",
+					"guest_name": "Tatiana Braga",
+					"rooms": 4,
+					"adults": 2,
+				},
+				"Test Hotel",
+			)
+			self.assertTrue(res["multi_room"])
+			self.assertEqual(res["rooms_booked"], 4)
+			self.assertEqual(res["adults_per_room"], 2)
+			self.assertEqual(res["total_guests"], 8)
+			self.assertEqual(res["total_amount"], 1000.0)
+			self.assertEqual(len(calls), 4)
+			self.assertTrue(all(c["adults"] == 2 for c in calls))
+			self.assertTrue(all("rooms" not in c for c in calls))
+			keys = [c.get("idempotency_key") for c in calls[1:]]
+			self.assertEqual(len(set(keys)), 3)
+			self.assertTrue(all(c.get("guest") == "GUEST-TATIANA" for c in calls[1:]))
+		finally:
+			self.assistant._resolve = orig_resolve
+			self.frappe.db.get_value = orig_get_value
+
+	def test_multi_room_auto_splits_total_adults_exceeding_unit_capacity(self):
+		calls = []
+		orig_resolve = self.assistant._resolve
+		orig_get_value = self.frappe.db.get_value
+		try:
+			def _fake_get_value(doctype, name, fields=None, as_dict=False):
+				if doctype == "Room Type":
+					return _AttrDict(adults_capacity=4, children_capacity=2, max_extra_beds=1, max_total_occupants=5)
+				return None
+
+			def _fake_create(**kw):
+				calls.append(dict(kw))
+				return {"reservation": f"RES-{len(calls)}", "amount_after_tax": 250.0, "currency": "BRL"}
+
+			self.frappe.db.get_value = _fake_get_value
+			self.assistant._resolve = lambda fn_name: _fake_create
+
+			# Even if LLM mistakenly passes combined adults=8 with rooms=4, split into 2 per room
+			res_even = self.assistant._run_tool(
+				"create_booking",
+				{
+					"room_type": "std",
+					"check_in_date": "2026-12-26",
+					"check_out_date": "2026-12-27",
+					"guest_name": "Tatiana Braga",
+					"rooms": 4,
+					"adults": 8,
+				},
+				"Test Hotel",
+			)
+			self.assertEqual([c["adults"] for c in calls], [2, 2, 2, 2])
+			self.assertEqual(res_even["total_guests"], 8)
+			self.assertTrue(all("over_capacity_reason" not in c for c in calls))
+
+			# Uneven split: rooms=2, adults=5 -> [3, 2]
+			calls.clear()
+			res_uneven = self.assistant._run_tool(
+				"create_booking",
+				{
+					"room_type": "std",
+					"check_in_date": "2026-12-26",
+					"check_out_date": "2026-12-27",
+					"guest_name": "Grupo Cinco",
+					"rooms": 2,
+					"adults": 5,
+				},
+				"Test Hotel",
+			)
+			self.assertEqual([c["adults"] for c in calls], [3, 2])
+			self.assertEqual(res_uneven["adults_per_room"], [3, 2])
+			self.assertEqual(res_uneven["total_guests"], 5)
+		finally:
+			self.assistant._resolve = orig_resolve
+			self.frappe.db.get_value = orig_get_value
+
+	def test_irca_staff_single_room_extra_bed_auto_populates_over_capacity_reason(self):
+		captured = []
+		orig_resolve = self.assistant._resolve
+		orig_get_value = self.frappe.db.get_value
+		try:
+			def _fake_get_value(doctype, name, fields=None, as_dict=False):
+				if doctype == "Room Type":
+					return _AttrDict(adults_capacity=4, children_capacity=2, max_extra_beds=1, max_total_occupants=5)
+				return None
+
+			self.frappe.db.get_value = _fake_get_value
+			self.assistant._resolve = lambda fn_name: lambda **kw: captured.append(dict(kw)) or {"reservation": "RES-EXTRA"}
+
+			# IRC-A staff booking 5 adults in a 4+1 room auto-populates over_capacity_reason
+			self.assistant._run_tool(
+				"create_booking",
+				{
+					"room_type": "std",
+					"check_in_date": "2026-12-26",
+					"check_out_date": "2026-12-27",
+					"guest_name": "Familia Grande",
+					"adults": 5,
+				},
+				"Test Hotel",
+			)
+			self.assertTrue(captured[-1].get("over_capacity_reason"))
+
+			# Non-IRC-A call does NOT auto-populate over_capacity_reason
+			self.frappe.local.request = {}
+			self.assistant._run_tool(
+				"create_booking",
+				{
+					"room_type": "std",
+					"check_in_date": "2026-12-26",
+					"check_out_date": "2026-12-27",
+					"guest_name": "Familia Grande Direct",
+					"adults": 5,
+				},
+				"Test Hotel",
+			)
+			self.assertNotIn("over_capacity_reason", captured[-1])
+		finally:
+			self.assistant._resolve = orig_resolve
+			self.frappe.db.get_value = orig_get_value
+
 
 if __name__ == "__main__":
 	unittest.main()
