@@ -830,9 +830,62 @@ TOOLS: tuple[ToolSpec, ...] = (
 			"action": _p("string", enum=["status", "assign", "unassign"]),
 			"status": _p("string"),
 			"user": _p("string"),
+			"property": _p("string", description="Optional property name; required if rooms=['ALL'] or bare room numbers are used."),
 		},
 		required=("rooms", "action"),
 		mutating=True,
+		group="Housekeeping",
+	),
+	_t(
+		"list_room_blocks",
+		"api.room_blocks",
+		"List room blocks (rooms held out of sale for maintenance, house use, VIP, or owner). active_only=1 returns only Active blocks (default).",
+		{
+			"active_only": _p("integer", description="1 for active blocks only (default), 0 for all."),
+		},
+		property=True,
+		group="Housekeeping",
+	),
+	_t(
+		"block_rooms",
+		"api.block_rooms",
+		"""Block one, several, a room type, or ALL rooms (room='ALL' or omitted)
+		out of sale for a date range [from_date, to_date). Computes to_date
+		deterministically from from_date + days (or duration_hours, default 1 day)
+		when omitted. Normalizes ES/PT/EN reason aliases to Maintenance, House Use,
+		VIP Hold, Owner, or Other. Skips already-blocked rooms idempotently and
+		skips rooms with active reservations, returning all conflicts clearly.""",
+		{
+			"from_date": _p("string", description="Start date YYYY-MM-DD (defaults to today)."),
+			"to_date": _p("string", description="Exclusive end date YYYY-MM-DD (optional; if omitted or equal to from_date, computed deterministically)."),
+			"days": _p("integer", description="Number of days/nights to block when to_date is omitted (default 1)."),
+			"duration_hours": _p("number", description="Duration in hours when to_date/days are omitted (rounded up to full days)."),
+			"room": _p("string", description="Single room number/docname, comma-separated rooms, or 'ALL' to block every room in the property (default ALL)."),
+			"rooms": _p("array", items=_p("string"), description="Optional explicit list of room numbers or docnames (or ['ALL'])."),
+			"room_type": _p("string", description="Optional room type filter (blocks only rooms of that type)."),
+			"reason": _p("string", description="Reason (Maintenance, House Use, VIP Hold, Owner, Other; accepts ES/PT aliases like mantenimiento/manutenção/reforma)."),
+			"note": _p("string", description="Optional note stored on the Room Block."),
+		},
+		mutating=True,
+		property=True,
+		group="Housekeeping",
+	),
+	_t(
+		"unblock_rooms",
+		"api.unblock_rooms",
+		"""Release one, several, or ALL active room blocks for this property.
+		Filter by block name, room ('ALL' or room number/docname), rooms list,
+		room_type, and/or from_date/to_date.""",
+		{
+			"name": _p("string", description="Specific Room Block ID to release."),
+			"room": _p("string", description="Room number/docname, comma-separated rooms, or 'ALL' (default ALL)."),
+			"rooms": _p("array", items=_p("string"), description="Optional list of room numbers or docnames."),
+			"room_type": _p("string", description="Optional room type filter."),
+			"from_date": _p("string", description="Optional start date YYYY-MM-DD to match blocks covering that date/window."),
+			"to_date": _p("string", description="Optional end date YYYY-MM-DD for window overlap matching."),
+		},
+		mutating=True,
+		property=True,
 		group="Housekeeping",
 	),
 	_t(

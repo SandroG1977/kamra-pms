@@ -255,6 +255,23 @@ EXTRA_TOOLS = {
 		"set_housekeeping_status",
 		"Set a room's housekeeping status: Clean, Dirty, Inspected, Ready, Out of Order.",
 		{"room": {"type": "string"}, "status": {"type": "string"}}, False, True),
+	"list_room_blocks": (
+		"room_blocks",
+		"List active room blocks (rooms held out of sale for maintenance, house use, VIP, or owner).",
+		{"active_only": {"type": "integer"}}, True, False),
+	"block_rooms": (
+		"block_rooms",
+		"Block one, several, a room type, or ALL rooms (room='ALL' or omitted) out of sale for a date range. Skips rooms with active reservations and returns conflicts.",
+		{"from_date": {"type": "string"}, "to_date": {"type": "string"},
+		 "days": {"type": "integer"}, "duration_hours": {"type": "number"},
+		 "room": {"type": "string"}, "room_type": {"type": "string"},
+		 "reason": {"type": "string"}, "note": {"type": "string"}}, True, True),
+	"unblock_rooms": (
+		"unblock_rooms",
+		"Release one, several, or ALL active room blocks for this property (optional filters: name, room, room_type, from_date, to_date).",
+		{"name": {"type": "string"}, "room": {"type": "string"},
+		 "room_type": {"type": "string"}, "from_date": {"type": "string"},
+		 "to_date": {"type": "string"}}, True, True),
 	"security_deposit_status": (
 		"security_deposit",
 		"A stay's refundable security deposit: the policy amount, what is "
@@ -1183,12 +1200,14 @@ TOOL_CHANNELS = {
 		"list_holiday_packages", "create_holiday_package", "update_holiday_package"
 	},
 	"housekeeping": {
-		"hk_queue", "hk_update_task", "set_room_hk_status", "raise_ticket"
+		"hk_queue", "hk_update_task", "set_room_hk_status", "raise_ticket",
+		"list_room_blocks", "block_rooms", "unblock_rooms"
 	},
 	"frontdesk": {
 		"front_desk_today", "find_reservations", "stay_detail", "check_in",
 		"checkout_context", "check_out", "get_folio", "post_charge", "record_payment",
-		"guest_search", "move_room", "room_move_preview", "update_guest_name"
+		"guest_search", "move_room", "room_move_preview", "update_guest_name",
+		"list_room_blocks", "block_rooms", "unblock_rooms"
 	}
 }
 

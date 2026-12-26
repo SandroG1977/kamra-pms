@@ -7694,16 +7694,42 @@ HK_BULK_MAX = 500
 
 @frappe.whitelist(methods=["POST"])
 @require_perm("Room", "update_rooms")
-def hk_bulk_update(rooms, action: str, status: str | None = None, user: str | None = None):
+def hk_bulk_update(rooms, action: str, status: str | None = None,
+                   user: str | None = None, property: str | None = None):
 	"""Many rooms at once from the Housekeeping Board. action: `status` (set
 	every room to `status`), `assign` (hand each room's open task to `user`)
 	or `unassign` (clear who has each room's open task). Every room goes
 	through the single-room rules (set_housekeeping_status, hk_assign_task)
 	in its own savepoint, so a refused room does not stop the others: the
 	result lists the rooms done and, per room, why the rest were not."""
-	if isinstance(rooms, str):
-		rooms = frappe.parse_json(rooms)
-	rooms = list(dict.fromkeys(r for r in (rooms or []) if isinstance(r, str)))
+	from kamra.crs import assert_property_access
+	raw_rooms = rooms
+	if isinstance(raw_rooms, str):
+		stripped = raw_rooms.strip()
+		if stripped.startswith("["):
+			raw_rooms = frappe.parse_json(stripped)
+		else:
+			raw_rooms = [stripped] if stripped else []
+	if property:
+		assert_property_access(property)
+		all_aliases = _ALL_ROOMS_ALIASES
+		if not raw_rooms or any(
+			isinstance(r, str) and " ".join(_strip_accents(r).strip().lower().split()) in all_aliases
+			for r in raw_rooms
+		):
+			rooms = [
+				r.name for r in frappe.get_all(
+					"Room",
+					filters={"property": property},
+					fields=["name"],
+					order_by="room_number asc",
+				)
+			]
+		else:
+			resolved = _resolve_block_target_rooms(property, rooms=raw_rooms)
+			rooms = [r["name"] for r in resolved]
+	else:
+		rooms = list(dict.fromkeys(r for r in (raw_rooms or []) if isinstance(r, str)))
 	if not rooms:
 		frappe.throw(_("Choose at least one room."))
 	if len(rooms) > HK_BULK_MAX:
@@ -11539,6 +11565,385 @@ def create_room_block(property: str, room: str, from_date: str,
 	log_action("room_block", "Room Block", doc.name, property,
 	           rationale=f"{reason}: {room} {from_date}→{to_date}")
 	return {"name": doc.name}
+
+
+_ALL_ROOMS_ALIASES = frozenset({
+	"", "all", "*", "todas", "todos", "all_rooms",
+	"toda la posada", "toda a pousada", "hotel", "posada", "pousada",
+})
+
+_ROOM_BLOCK_REASON_ALIASES = {
+	"Maintenance": frozenset({
+		"maintenance", "mantenimiento", "manutencao", "reforma", "obra", "obras",
+		"reparo", "reparacion", "out of order", "ooo", "fuera de servicio",
+		"fora de servico", "bloqueo", "bloqueio",
+	}),
+	"House Use": frozenset({
+		"house use", "house", "uso interno", "uso da casa", "casa",
+		"staff", "equipo", "equipe",
+	}),
+	"VIP Hold": frozenset({
+		"vip", "vip hold", "bloqueo vip", "bloqueio vip",
+	}),
+	"Owner": frozenset({
+		"owner", "dueno", "propietario", "dono",
+	}),
+}
+
+
+def _normalize_room_block_reason(reason: str | None, note: str | None = None) -> tuple[str, str | None]:
+	"""Normalize free-text ES/PT/EN reason into a valid Room Block Select option."""
+	raw = str(reason or "").strip()
+	clean_note = str(note).strip() if note else None
+	if not raw:
+		return "Maintenance", clean_note
+	norm = " ".join(_strip_accents(raw).lower().split())
+	for canonical, aliases in _ROOM_BLOCK_REASON_ALIASES.items():
+		if norm in aliases:
+			return canonical, clean_note
+	return "Other", (clean_note or raw)
+
+
+def _resolve_block_date_window(
+	from_date: str | None,
+	to_date: str | None = None,
+	days: int | None = None,
+	duration_hours: float | None = None,
+):
+	"""Compute deterministic inclusive-start / exclusive-end [start, end) window."""
+	start = getdate(from_date) if from_date else getdate(nowdate())
+	if to_date is not None and str(to_date).strip() != "":
+		end = getdate(to_date)
+		if end == start:
+			end = getdate(add_days(start, 1))
+		elif end < start:
+			frappe.throw(_("to_date must be on or after from_date."))
+	else:
+		if days is not None and str(days).strip() != "":
+			n_days = max(1, int(days))
+		elif duration_hours is not None and str(duration_hours).strip() != "":
+			n_days = max(1, math.ceil(float(duration_hours) / 24.0))
+		else:
+			n_days = 1
+		end = getdate(add_days(start, n_days))
+	nights = (end - start).days
+	return start, end, nights
+
+
+def _resolve_block_target_rooms(
+	property: str,
+	room: str | None = None,
+	rooms=None,
+	room_type: str | None = None,
+) -> list[dict]:
+	"""Resolve target rooms dynamically for `property` (supports ALL, bare room numbers,
+	docnames, comma-separated strings, lists, and optional room_type filtering)."""
+	prop_rooms = frappe.get_all(
+		"Room",
+		filters={"property": property},
+		fields=["name", "room_number", "room_type"],
+		order_by="room_number asc",
+	)
+	if room_type is not None and str(room_type).strip() != "":
+		rt_norm = " ".join(_strip_accents(str(room_type)).lower().split())
+		rt_rows = frappe.get_all(
+			"Room Type",
+			filters={"property": property},
+			fields=["name", "room_type_name", "code"],
+		)
+		matched_rts = set()
+		for rt in rt_rows:
+			for val in (rt.get("name"), rt.get("room_type_name"), rt.get("code")):
+				if val and " ".join(_strip_accents(str(val)).lower().split()) == rt_norm:
+					matched_rts.add(rt.get("name"))
+					break
+		if not matched_rts:
+			resolved_rt = _normalize_optional_room_type(property, room_type)
+			if resolved_rt:
+				matched_rts.add(resolved_rt)
+		if not matched_rts:
+			frappe.throw(_("Room type '{0}' not found in {1}.").format(room_type, property))
+		prop_rooms = [r for r in prop_rooms if r.get("room_type") in matched_rts]
+
+	parsed_list: list[str] = []
+	if isinstance(rooms, str):
+		s = rooms.strip()
+		if s.startswith("["):
+			parsed = frappe.parse_json(s)
+			parsed_list = [str(x).strip() for x in (parsed or []) if str(x).strip()]
+		elif s:
+			parsed_list = [tok.strip() for tok in s.split(",") if tok.strip()]
+	elif isinstance(rooms, (list, tuple, set)):
+		parsed_list = [str(x).strip() for x in rooms if str(x).strip()]
+
+	room_str = str(room).strip() if room is not None else ""
+	if not parsed_list and room_str:
+		norm_room = " ".join(_strip_accents(room_str).lower().split())
+		if norm_room in _ALL_ROOMS_ALIASES:
+			return list(prop_rooms)
+		parsed_list = [tok.strip() for tok in room_str.split(",") if tok.strip()]
+
+	if not parsed_list:
+		return list(prop_rooms)
+
+	if any(" ".join(_strip_accents(tok).lower().split()) in _ALL_ROOMS_ALIASES for tok in parsed_list):
+		return list(prop_rooms)
+
+	by_name = {str(r.get("name")).strip().lower(): r for r in prop_rooms if r.get("name")}
+	by_num = {str(r.get("room_number")).strip().lower(): r for r in prop_rooms if r.get("room_number") is not None}
+
+	selected: list[dict] = []
+	seen: set[str] = set()
+	missing: list[str] = []
+	for tok in parsed_list:
+		key = tok.lower()
+		match = by_name.get(key) or by_num.get(key)
+		if not match:
+			missing.append(tok)
+			continue
+		if match["name"] not in seen:
+			seen.add(match["name"])
+			selected.append(match)
+	if missing:
+		valid_nums = ", ".join(str(r.get("room_number") or r.get("name")) for r in prop_rooms)
+		frappe.throw(
+			_("Room(s) not found in {0}: {1}. Valid rooms: {2}").format(
+				property, ", ".join(missing), valid_nums or "none"
+			)
+		)
+	return selected
+
+
+@frappe.whitelist(methods=["POST"])
+@require_perm("Room Block", "manage_blocks")
+def block_rooms(
+	property: str,
+	from_date: str | None = None,
+	to_date: str | None = None,
+	days: int | None = None,
+	duration_hours: float | None = None,
+	room: str | None = None,
+	rooms=None,
+	room_type: str | None = None,
+	reason: str = "Maintenance",
+	note: str | None = None,
+):
+	"""Hold one, several, a room type, or ALL rooms out of sale for [from_date, to_date).
+	Deterministically resolves dates, reason aliases, and bare room numbers. Skips
+	already-blocked rooms idempotently and skips rooms with active reservation clashes
+	without aborting the rest of the batch."""
+	from kamra.crs import assert_property_access
+	from kamra.savings import log_action
+
+	assert_property_access(property)
+	start_d, end_d, nights = _resolve_block_date_window(
+		from_date, to_date=to_date, days=days, duration_hours=duration_hours
+	)
+	norm_reason, norm_note = _normalize_room_block_reason(reason, note)
+	targets = _resolve_block_target_rooms(property, room=room, rooms=rooms, room_type=room_type)
+	if not targets:
+		frappe.throw(_("No rooms found to block for this property/filter."))
+
+	start_str = str(start_d)
+	end_str = str(end_d)
+	blocked_rooms: list[dict] = []
+	already_blocked: list[dict] = []
+	skipped_conflicts: list[dict] = []
+
+	for target in targets:
+		room_name = target["name"]
+		room_num = target.get("room_number") or room_name
+		existing = frappe.get_all(
+			"Room Block",
+			filters={
+				"property": property,
+				"room": room_name,
+				"block_status": "Active",
+				"from_date": ("<=", start_str),
+				"to_date": (">=", end_str),
+			},
+			fields=["name", "from_date", "to_date", "reason"],
+			limit=1,
+		)
+		if existing:
+			ex = existing[0]
+			already_blocked.append({
+				"name": ex.get("name"),
+				"room": room_name,
+				"room_number": room_num,
+				"from_date": str(ex.get("from_date")),
+				"to_date": str(ex.get("to_date")),
+				"reason": ex.get("reason"),
+			})
+			continue
+
+		frappe.db.savepoint("bulk_room_block")
+		try:
+			doc = frappe.get_doc({
+				"doctype": "Room Block",
+				"property": property,
+				"room": room_name,
+				"from_date": start_str,
+				"to_date": end_str,
+				"reason": norm_reason,
+				"note": norm_note,
+				"block_status": "Active",
+			})
+			doc.insert(ignore_permissions=True)
+			log_action(
+				"room_block",
+				"Room Block",
+				doc.name,
+				property,
+				rationale=f"{norm_reason}: {room_num} {start_str}→{end_str}",
+			)
+			blocked_rooms.append({
+				"name": doc.name,
+				"room": room_name,
+				"room_number": room_num,
+				"room_type": target.get("room_type"),
+			})
+		except frappe.ValidationError as e:
+			frappe.db.rollback(save_point="bulk_room_block")
+			frappe.clear_messages()
+			skipped_conflicts.append({
+				"room": room_name,
+				"room_number": room_num,
+				"error": str(e),
+			})
+
+	if blocked_rooms:
+		frappe.db.commit()
+
+	return {
+		"ok": len(skipped_conflicts) == 0,
+		"property": property,
+		"from_date": start_str,
+		"to_date": end_str,
+		"nights": nights,
+		"reason": norm_reason,
+		"note": norm_note,
+		"total_rooms_targeted": len(targets),
+		"blocked_count": len(blocked_rooms),
+		"already_blocked_count": len(already_blocked),
+		"skipped_conflicts_count": len(skipped_conflicts),
+		"blocked_rooms": blocked_rooms,
+		"already_blocked": already_blocked,
+		"skipped_conflicts": skipped_conflicts,
+	}
+
+
+@frappe.whitelist(methods=["POST"])
+@require_perm("Room Block", "manage_blocks")
+def unblock_rooms(
+	property: str,
+	name: str | None = None,
+	room: str | None = None,
+	rooms=None,
+	room_type: str | None = None,
+	from_date: str | None = None,
+	to_date: str | None = None,
+):
+	"""Release one, several, or ALL active room blocks for `property`.
+	Optionally filters by block `name`, `room`/`rooms`/`room_type`, and date window."""
+	from kamra.crs import assert_property_access
+	from kamra.savings import log_action
+
+	assert_property_access(property)
+	released: list[dict] = []
+
+	if name and str(name).strip():
+		block_name = str(name).strip()
+		doc = frappe.get_doc("Room Block", block_name)
+		if doc.property != property:
+			frappe.throw(_("Room Block {0} does not belong to {1}.").format(block_name, property))
+		room_num = frappe.db.get_value("Room", doc.room, "room_number") or doc.room
+		if doc.block_status == "Active":
+			doc.block_status = "Released"
+			doc.released_by = frappe.session.user
+			doc.released_on = now_datetime()
+			doc.save(ignore_permissions=True)
+			log_action("room_unblock", "Room Block", doc.name, property, rationale=f"released {room_num}")
+			frappe.db.commit()
+			released.append({
+				"name": doc.name,
+				"room": doc.room,
+				"room_number": room_num,
+				"from_date": str(doc.from_date),
+				"to_date": str(doc.to_date),
+				"reason": doc.reason,
+			})
+		return {
+			"ok": True,
+			"property": property,
+			"released_count": len(released),
+			"released_blocks": released,
+		}
+
+	targets = _resolve_block_target_rooms(property, room=room, rooms=rooms, room_type=room_type)
+	target_by_name = {t["name"]: (t.get("room_number") or t["name"]) for t in targets}
+	if not target_by_name:
+		return {
+			"ok": True,
+			"property": property,
+			"released_count": 0,
+			"released_blocks": [],
+		}
+
+	rows = frappe.get_all(
+		"Room Block",
+		filters={
+			"property": property,
+			"block_status": "Active",
+			"room": ("in", list(target_by_name.keys())),
+		},
+		fields=["name", "room", "from_date", "to_date", "reason"],
+		order_by="from_date asc",
+	)
+
+	fd = getdate(from_date) if (from_date is not None and str(from_date).strip() != "") else None
+	td = getdate(to_date) if (to_date is not None and str(to_date).strip() != "") else None
+	if fd is not None and td is not None and td == fd:
+		td = getdate(add_days(fd, 1))
+
+	for row in rows:
+		b_from = getdate(row["from_date"])
+		b_to = getdate(row["to_date"])
+		if fd is not None and td is not None:
+			if not (b_from < td and b_to > fd):
+				continue
+		elif fd is not None:
+			if not (b_from <= fd < b_to or b_from == fd):
+				continue
+		elif td is not None:
+			if not (b_from < td):
+				continue
+
+		doc = frappe.get_doc("Room Block", row["name"])
+		doc.block_status = "Released"
+		doc.released_by = frappe.session.user
+		doc.released_on = now_datetime()
+		doc.save(ignore_permissions=True)
+		room_num = target_by_name.get(doc.room, doc.room)
+		log_action("room_unblock", "Room Block", doc.name, property, rationale=f"released {room_num}")
+		released.append({
+			"name": doc.name,
+			"room": doc.room,
+			"room_number": room_num,
+			"from_date": str(doc.from_date),
+			"to_date": str(doc.to_date),
+			"reason": doc.reason,
+		})
+
+	if released:
+		frappe.db.commit()
+
+	return {
+		"ok": True,
+		"property": property,
+		"released_count": len(released),
+		"released_blocks": released,
+	}
 
 
 @frappe.whitelist(methods=["POST"])
