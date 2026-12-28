@@ -205,8 +205,30 @@ jobs:
                 -f /opt/kamra/frappe_docker/compose.yaml \
                 -f /opt/kamra/frappe_docker/overrides/compose.mariadb.yaml \
                 -f /opt/kamra/frappe_docker/overrides/compose.redis.yaml \
-                -f /opt/kamra/frappe_docker/overrides/compose.noproxy.yaml "$@"
+                -f /opt/kamra/frappe_docker/overrides/compose.noproxy.yaml \
+                -f /opt/kamra/frappe_docker/overrides/compose.hos-network.yaml "$@"
             }
+
+            echo "🌐 0. Sincronizando override compose.hos-network.yaml para workers..."
+            sudo tee /opt/kamra/frappe_docker/overrides/compose.hos-network.yaml >/dev/null <<'YAML'
+            services:
+              queue-short:
+                networks:
+                  - default
+                  - hos_network
+              queue-long:
+                networks:
+                  - default
+                  - hos_network
+              scheduler:
+                networks:
+                  - default
+                  - hos_network
+            networks:
+              default:
+              hos_network:
+                external: true
+            YAML
 
             cleanup() {
               sudo docker logout ghcr.io >/dev/null 2>&1 || true
@@ -242,6 +264,10 @@ jobs:
               echo "❌ Backend no respondió a tiempo tras recreate."
               exit 1
             fi
+
+            echo "🔗 6.5. Configurando URLs globales de webhooks UnitHOS en common_site_config.json..."
+            compose exec -T backend bench set-config -g unithos_webhook_url "http://unithos-mcp-business:3004/api/v1/webhooks/frappe/deal-stage"
+            compose exec -T backend bench set-config -g unithos_pms_webhook_url "http://unithos-mcp-business:3004/api/v1/webhooks/kamra"
 
             echo "⚡ 7. Ejecutando migraciones y limpiando caché (${TARGET_SITE})..."
             if [ "$TARGET_SITE" = "all" ]; then

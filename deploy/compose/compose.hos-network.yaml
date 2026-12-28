@@ -1,0 +1,23 @@
+# Attach Frappe background workers and scheduler to the shared UnitHOS Docker
+# network (`hos_network`) so outbound webhooks from `queue-short` / `queue-long`
+# can reach `http://unithos-mcp-business:3004`.
+services:
+  queue-short:
+    networks:
+      - default
+      - hos_network
+
+  queue-long:
+    networks:
+      - default
+      - hos_network
+
+  scheduler:
+    networks:
+      - default
+      - hos_network
+
+networks:
+  default:
+  hos_network:
+    external: true
