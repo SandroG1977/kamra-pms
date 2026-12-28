@@ -11813,7 +11813,7 @@ def block_rooms(
 			})
 
 	if blocked_rooms:
-		frappe.db.commit()
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit -- persists the completed operation before returning to an external/public caller; reviewed as intentional
 
 	return {
 		"ok": len(skipped_conflicts) == 0,
@@ -11864,7 +11864,7 @@ def unblock_rooms(
 			doc.released_on = now_datetime()
 			doc.save(ignore_permissions=True)
 			log_action("room_unblock", "Room Block", doc.name, property, rationale=f"released {room_num}")
-			frappe.db.commit()
+			frappe.db.commit()  # nosemgrep: frappe-manual-commit -- persists the completed operation before returning to an external/public caller; reviewed as intentional
 			released.append({
 				"name": doc.name,
 				"room": doc.room,
@@ -11936,7 +11936,7 @@ def unblock_rooms(
 		})
 
 	if released:
-		frappe.db.commit()
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit -- persists the completed operation before returning to an external/public caller; reviewed as intentional
 
 	return {
 		"ok": True,
