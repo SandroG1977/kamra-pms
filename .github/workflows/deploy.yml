@@ -210,25 +210,7 @@ jobs:
             }
 
             echo "🌐 0. Sincronizando override compose.hos-network.yaml para workers..."
-            sudo tee /opt/kamra/frappe_docker/overrides/compose.hos-network.yaml >/dev/null <<'YAML'
-            services:
-              queue-short:
-                networks:
-                  - default
-                  - hos_network
-              queue-long:
-                networks:
-                  - default
-                  - hos_network
-              scheduler:
-                networks:
-                  - default
-                  - hos_network
-            networks:
-              default:
-              hos_network:
-                external: true
-            YAML
+            printf '%s\n' 'services:' '  queue-short:' '    networks:' '      - default' '      - hos_network' '  queue-long:' '    networks:' '      - default' '      - hos_network' '  scheduler:' '    networks:' '      - default' '      - hos_network' 'networks:' '  default:' '  hos_network:' '    external: true' | sudo tee /opt/kamra/frappe_docker/overrides/compose.hos-network.yaml >/dev/null
 
             cleanup() {
               sudo docker logout ghcr.io >/dev/null 2>&1 || true
